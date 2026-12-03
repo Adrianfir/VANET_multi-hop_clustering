@@ -1,43 +1,16 @@
-"""DHCV final-results runner (sequential, no multiprocessing).
+"""VMaSC clustering-only / SUMO trace runner, sequential and reproducible.
 
-Replaces main.py for the *clustering-only* DHCV experiment in the framework
-containing DataTable._dhcv_update_cluster() and DHCV options in
-options/constants.py. Does not change the DHCV clustering logic.
+Implements the VMaSC CH/CM state machine of Ucar, Ergen and Ozkasap,
+IEEE Transactions on Vehicular Technology, 65(4), 2016, Section III.
+No LTE/routing. HELLO/JOIN transmissions are reliable at each 1-second SUMO
+observation boundary (not an ns-3 model). Times and capacities match Table V
+unless explicitly overridden; departures and link losses use reactive rules.
 
-Original tick order is preserved:
-    update -> update_cluster -> stand_alones_cluster -> update_kernels ->
-    record_mmzca_stability -> update_tvct.
-For DHCV, the two middle MMZCA-only maintenance calls are no-ops.
-
-Defaults match the final MMZCA experiment: small/mid/large datasets,
-TR 100/200/300 m, 28 sequential 250-tick windows per dataset/TR,
-starts 300, 400, ..., 3000, inclusive (252 simulations in total).
-
-Outputs in simulation_results/DHCV_final_D<D>_250ticks/:
-  results_<dataset>_TR<tr>_start<start>.csv  individual flat CSV
-  all_results.csv                            all successful windows
-  summary_ci.csv                             mean and 95% CI by metric
-  summary_ci_wide.csv                        <metric>_mean / _ci95_lower / _ci95_upper
-  experiment_metadata.json                   exact settings and metric definitions
-  failed_runs.csv                            failures, if any
-
-RCAP is computed from DHCV's observed committed states. Its own measurement-
-only root-incarnation registry increments when a vehicle newly becomes a CH;
-this is necessary because DHCV does not maintain MMZCA kernel incarnations.
-A physically broken CM->root path is not counted as a valid affiliation,
-even during DHCV's VI grace period. Same-root parent changes are permitted.
-This measurement does not modify DHCV state or its election policy.
-
-The fixed D-hop bound for DHCV is --dhcv-d (synced to config.h_max for
-metric validation). RI and VI defaults come from the project's config.
-
-Overlapping windows produce approximate within-trace block-bootstrap CIs,
-not independent-traffic-seed CIs.
-
-Examples:
-  python main.py --dhcv-d 3
-  python main.py --dhcv-d 3 --dhcv-ri 150 --dhcv-vi 10 --resume
-  python main.py --dhcv-d 3 --datasets mid --transmission-ranges 300 --num-runs 1
+Uses the same CSV fields, 28 start times (300..3000), 250-tick windows,
+three density files and TR=100/200/300 as MMZCA final-results framework.
+Writes per-window results and all_results.csv, summary_ci.csv,
+summary_ci_wide.csv, experiment_metadata.json, failed_runs.csv.
+Overlapping windows do not constitute independent traffic realizations.
 """
 
 from __future__ import annotations
@@ -63,8 +36,8 @@ import numpy as np
 
 DATASET_SUFFIXES = {"small": "smallsize", "mid": "midsize", "large": "largesize"}
 DEFAULT_TRANSMISSION_RANGES = (100, 200, 300)
-DEFAULT_RUN_LENGTH = 200
-DEFAULT_FIRST_START = 400
+DEFAULT_RUN_LENGTH = 250
+DEFAULT_FIRST_START = 300
 DEFAULT_LAST_START = 3000  # inclusive final window start
 DEFAULT_START_STEP = 100
 DEFAULT_NUMBER_OF_RUNS = (DEFAULT_LAST_START - DEFAULT_FIRST_START) // DEFAULT_START_STEP + 1
@@ -72,7 +45,7 @@ DEFAULT_RCAP_HORIZON = 20  # seconds, chosen for this experiment; configurable
 DEFAULT_CI_LEVEL = 0.95
 DEFAULT_BOOTSTRAP_REPS = 2000
 DEFAULT_BOOTSTRAP_BLOCK = 3  # overlapping, chronologically ordered windows
-DEFAULT_RANDOM_SEED = 42
+DEFAULT_RANDOM_SEED = 2026
 
 VCSMR_FIELDS = (
     "vcsm_r", "AR", "average_R", "CCR", "avg_L_CM", "ECHR",
@@ -93,9 +66,11 @@ GENERAL_FIELDS = (
     "n_vehs", "n_buses", "avg_chs", "avg_stand_alones", "execution_time",
     "average_hops", "ticks_with_cms", "cm_tick_observations",
     "avg_ch_percentage", "avg_sa_percentage", "avg_cm_count",
-    "dhcv_same_root_parent_switches", "same_root_parent_switches_per_second",
-    "dhcv_renewals", "dhcv_vi_recoveries", "dhcv_ch_to_cm_changes",
-    "avg_tvct", "total_tvct", "avg_valid_cm_count", "avg_invalid_cm_count",
+    "vmasc_same_root_parent_switches", "same_root_parent_switches_per_second",
+    "avg_iso_chs", "avg_se_vehicles", "avg_in_vehicles", "avg_cm_percentage",
+    "cm_vehicle_time_coverage", "valid_cm_vehicle_time_coverage",
+    "avg_valid_cm_count", "avg_invalid_cm_count", "vmasc_joins",
+    "vmasc_merges", "vmasc_ch_elections", "vmasc_se_retries",
     "stability_evaluation", "RCAP", "RCAP_numerator", "RCAP_denominator",
 )
 RESULT_FIELDS = GENERAL_FIELDS + VCSMR_FIELDS + VCSMCM_FIELDS
@@ -119,18 +94,22 @@ def parse_args():
     p.add_argument("--num-runs", type=int, default=DEFAULT_NUMBER_OF_RUNS)
     p.add_argument("--first-start", type=int, default=DEFAULT_FIRST_START)
     p.add_argument("--start-step", type=int, default=DEFAULT_START_STEP)
-    p.add_argument("--dhcv-d", type=int, default=None,
-                   help="DHCV maximum cluster depth D (default: options/constants.py dhcv_d)")
-    p.add_argument("--dhcv-ri", type=int, default=None,
-                   help="DHCV network renewal interval RI (default: project configuration)")
-    p.add_argument("--dhcv-vi", type=int, default=None,
-                   help="DHCV verification/grace interval VI (default: project configuration)")
-    p.add_argument("--dhcv-threshold-mode", choices=("normalized", "literal"), default=None,
-                   help="DHCV relative-mobility threshold: project default unless overridden")
-    p.add_argument("--dhcv-isolated-policy", choices=("sa", "paper_ch"), default=None,
-                   help="DHCV treatment of isolated vehicles: project default unless overridden")
+    p.add_argument("--h-max", type=int, default=None,
+                   help="VMaSC MAX_HOP (default 3, as in the published Table V)")
+    p.add_argument("--vmasc-max-member-ch", type=int, default=5,
+                   help="Published MAXMEMBER_CH: direct CH children, default 5")
+    p.add_argument("--vmasc-max-member-cm", type=int, default=1,
+                   help="Published MAXMEMBER_CM: direct CM children, default 1")
+    p.add_argument("--vmasc-direction-tolerance-deg", type=float, default=90.0,
+                   help="Same-direction angular criterion; numerical angle not specified by paper")
+    p.add_argument("--vmasc-in-timer", type=float, default=2.0)
+    p.add_argument("--vmasc-se-timer", type=float, default=2.0)
+    p.add_argument("--vmasc-ch-timer", type=float, default=2.0)
+    p.add_argument("--vmasc-cm-timer", type=float, default=2.0)
+    p.add_argument("--vmasc-merge-timer", type=float, default=2.0)
+    p.add_argument("--vmasc-iso-ch-timer", type=float, default=2.0)
     p.add_argument("--rcap-horizon", type=int, default=DEFAULT_RCAP_HORIZON,
-                   help="Fixed RCAP horizon in seconds (default 20)")
+                   help="Fixed root-affiliation persistence horizon in seconds (default 20)")
     p.add_argument("--ci-method", choices=("block-bootstrap", "t"), default="block-bootstrap")
     p.add_argument("--bootstrap-replicates", type=int, default=DEFAULT_BOOTSTRAP_REPS)
     p.add_argument("--bootstrap-block-windows", type=int, default=DEFAULT_BOOTSTRAP_BLOCK)
@@ -211,136 +190,120 @@ def fixed_seed(base_seed, dataset, tr, start):
     return int.from_bytes(hashlib.blake2b(stamp, digest_size=4).digest(), "big")
 
 
-class DHCVRCAPTracker:
-    """Manuscript RCAP for DHCV, using a measurement-only root epoch registry.
+class RCAPTracker:
+    """Sliding fixed-horizon RCAP using per-vehicle O(1) streak bookkeeping.
 
-    A root's epoch changes on CH demotion->promotion, including after an absence.
-    A stable CH survives RI renewals without a new incarnation. A parent change
-    within the same root is permitted if each committed path remains feasible.
-    The sample boundaries are [t-T_s, ..., t], requiring T_s+1 consecutive ticks.
-
-    Since DHCV does not propagate kernel_root_incarnation, it MUST NOT use the
-    MMZCA RCAP implementation's node/kernel epochs.
+    At each committed tick a vehicle is eligible if it was present at all
+    T_s+1 observed tick boundaries from t-T_s through t (one-second SUMO ticks).
+    Success additionally requires CM status, a valid committed physical parent
+    chain and the same (root identifier, root incarnation) at every boundary.
     """
 
     def __init__(self, horizon: int):
         if horizon < 1:
-            raise ValueError("RCAP horizon must be >= 1")
+            raise ValueError("RCAP horizon must be >= 1 second")
         self.horizon = horizon
-        self.last = {}   # vid -> (tick, presence_streak, cm_streak, root_key, parent)
-        self.active_roots = set()
-        self.root_epochs = {}
+        self.last = {}  # veh_id -> (last_tick, presence_streak, cm_streak, root_incarnation)
         self.numerator = 0
         self.denominator = 0
+        self.zero_epoch_count = 0
 
-    @staticmethod
-    def _valid_path(cluster, cfg, vid, root_id):
-        """Check the physical committed forest and in-area status of EVERY node."""
-        check = getattr(cluster, "_mmzca_valid_committed_path", None)
-        if not callable(check):
-            raise RuntimeError("DHCV baseline needs DataTable._mmzca_valid_committed_path")
-        if not check(vid, cfg):
-            return False
-        # This extra check excludes a path routed through an out-of-area node.
-        seen = set()
-        node_id = vid
-        while node_id not in seen:
-            seen.add(node_id)
-            st = cluster.veh_table.values(node_id) or cluster.bus_table.values(node_id)
-            if st is None or not st.get("in_area", False):
-                return False
-            if node_id == root_id:
-                return st.get("cluster_head") is True
-            node_id = (st.get("parent_node") or st.get("parent_id") or
-                       st.get("secondary_ch") or st.get("primary_ch"))
-            if node_id is None:
-                return False
-        return False
+    def observe(self, cluster, config):
+        path_check = getattr(cluster, "_mmzca_valid_committed_path", None)
+        if not callable(path_check):
+            raise RuntimeError("RCAP needs DataTable._mmzca_valid_committed_path() "
+                               "from your MMZCA implementation. Please provide the "
+                               "current data_cluster.py before using RCAP.")
 
-    def observe(self, cluster, cfg):
         now = int(cluster.time)
-        roots = {vid for vid in cluster.veh_table.ids()
-                 if (cluster.veh_table.values(vid).get("in_area", False)
-                     and cluster.veh_table.values(vid).get("cluster_head") is True)}
-        for root_id in roots - self.active_roots:
-            self.root_epochs[root_id] = self.root_epochs.get(root_id, 0) + 1
-        self.active_roots = roots
-
         next_states = {}
         for vid in cluster.veh_table.ids():
             st = cluster.veh_table.values(vid)
-            if st is None or not st.get("in_area", False):
+            if not st or not st.get("in_area", False):
                 continue
+
             previous = self.last.get(vid)
             consecutive = previous is not None and previous[0] == now - 1
-            presence = previous[1] + 1 if consecutive else 1
-            root_id = st.get("root_ch") or st.get("primary_ch")
-            parent = (st.get("parent_node") or st.get("parent_id") or
-                      st.get("secondary_ch") or st.get("primary_ch"))
-            root_key = None
-            if (st.get("cluster_head") is not True and root_id in roots
-                    and st.get("root_connection_valid") is True
-                    and self._valid_path(cluster, cfg, vid, root_id)):
-                root_key = (root_id, self.root_epochs[root_id])
+            presence_streak = (previous[1] + 1) if consecutive else 1
 
-            cm_streak = (previous[2] + 1 if consecutive and root_key is not None
-                         and previous[3] == root_key else
-                         (1 if root_key is not None else 0))
-            next_states[vid] = (now, presence, cm_streak, root_key, parent)
-            if presence >= self.horizon + 1:
+            root_key = None
+            root_id = st.get("root_ch") or st.get("primary_ch")
+            if st.get("cluster_head") is not True and root_id is not None and \
+                    st.get("root_connection_valid") is True and path_check(vid, config):
+                root_st = (cluster.veh_table.values(root_id)
+                           or cluster.bus_table.values(root_id))
+                if root_st is not None:
+                    epoch = root_st.get("kernel_root_incarnation")
+                    if epoch is None:
+                        # Without an incarnation token, persistence through a
+                        # CH demotion/re-promotion cannot be verified correctly.
+                        self.zero_epoch_count += 1
+                    else:
+                        root_key = (root_id, epoch)
+
+            cm_streak = (previous[2] + 1
+                         if consecutive and root_key is not None and previous[3] == root_key
+                         else (1 if root_key is not None else 0))
+            next_states[vid] = (now, presence_streak, cm_streak, root_key)
+
+            if presence_streak >= self.horizon + 1:
                 self.denominator += 1
                 if cm_streak >= self.horizon + 1:
                     self.numerator += 1
-        self.last = next_states
-        return {vid: (v[3], v[4]) for vid, v in next_states.items()
-                if v[3] is not None}
+
+        self.last = next_states  # absent/outside vehicles cannot bridge a gap
 
     def result(self):
+        if self.zero_epoch_count:
+            raise RuntimeError(
+                f"RCAP could not verify root incarnation on {self.zero_epoch_count} "
+                "valid CM observations. Fix/enable kernel_root_incarnation "
+                "tracking in data_cluster.py before reporting RCAP."
+            )
         return (self.numerator / self.denominator if self.denominator else None,
                 self.numerator, self.denominator)
 
 
 def tick_metrics(cluster, cfg):
-    """Counts for every in-area ordinary vehicle; valid CM-root depth separately.
+    """Count in-area states, valid committed CM paths, and root hop distances.
 
-    DHCV may retain an invalid link during VI grace. Such CMs retain their
-    structural CM role (for counts), but are excluded from *physically valid*
-    hop-depth averages and RCAP successes.
+    IN and SE are measured as unclustered roles (SA) for compatibility with
+    MMZCA's CH/CM/SA stability summaries. ISO-CH is a CH (reported separately).
     """
-    n_area = ch_count = sa_count = cm_count = valid_cm = 0
-    invalid_cm = 0
-    hop_total = 0
-    check = getattr(cluster, "_mmzca_valid_committed_path", None)
-    if not callable(check):
-        raise RuntimeError("DHCV implementation is missing committed-path validation")
+    n_area = ch_count = cm_count = sa_count = iso = se = initial = valid = invalid = 0
+    hop_sum = 0
     for vid in cluster.veh_table.ids():
         st = cluster.veh_table.values(vid)
-        if not st or not st.get("in_area", False):
+        if not st or not st.get('in_area',False):
             continue
         n_area += 1
-        if st.get("cluster_head") is True:
+        role = st.get('vmasc_state')
+        if role in ('CH','ISO_CH'):
             ch_count += 1
-            continue
-        root = st.get("root_ch") or st.get("primary_ch")
-        if root is None:
-            sa_count += 1
-            continue
-        cm_count += 1
-        depth = st.get("hop_count")
-        if not isinstance(depth, (int, np.integer)) or isinstance(depth, bool) or not 1 <= depth <= int(cfg.dhcv_d):
-            raise RuntimeError(f"Tick {cluster.time}: CM {vid} has invalid depth {depth!r} for DHCV D={cfg.dhcv_d}")
-        if st.get("root_connection_valid") is True and DHCVRCAPTracker._valid_path(cluster, cfg, vid, root):
-            valid_cm += 1
-            hop_total += int(depth)
+            iso += int(role=='ISO_CH')
+        elif role == 'CM':
+            cm_count += 1
+            depth = st.get('hop_count')
+            if not isinstance(depth,int) or not 1 <= depth <= cfg.h_max:
+                raise RuntimeError(f'Invalid VMaSC hop_count for {vid}: {depth!r}')
+            if st.get('root_connection_valid') and cluster._mmzca_valid_committed_path(vid,cfg):
+                valid += 1
+                hop_sum += depth
+            else:
+                invalid += 1
         else:
-            invalid_cm += 1
-    return {
-        "average_hops": hop_total / valid_cm if valid_cm else None,
-        "cm_count": cm_count, "valid_cm_count": valid_cm,
-        "invalid_cm_count": invalid_cm,
-        "ch_percent": 100.0 * ch_count / n_area if n_area else None,
-        "sa_percent": 100.0 * sa_count / n_area if n_area else None,
-    }
+            sa_count += 1
+            se += int(role=='SE')
+            initial += int(role=='IN')
+    assert n_area == ch_count + cm_count + sa_count
+    return dict(n_area=n_area, ch_count=ch_count, cm_count=cm_count,
+                sa_count=sa_count, iso_ch_count=iso, se_count=se,
+                in_count=initial, valid_cm_count=valid,
+                invalid_cm_count=invalid,
+                average_hops=hop_sum/valid if valid else None,
+                ch_percent=100*ch_count/n_area if n_area else None,
+                sa_percent=100*sa_count/n_area if n_area else None,
+                cm_percent=100*cm_count/n_area if n_area else None)
 
 
 def extract_required_metric_fields(dictionary, fields, name):
@@ -353,108 +316,86 @@ def extract_required_metric_fields(dictionary, fields, name):
 
 
 def run_one_job(cfg, dataset, tr, start, rcap_horizon, progress_every):
-    """One DHCV clustering-only observation window; preserve the user's tick order."""
+    """Execute a full VMaSC window with independent state (no MMZCA formation)."""
     from data_cluster import DataTable
-
-    if str(getattr(cfg, "algorithm", "")).upper() != "DHCV":
-        raise ValueError("Config algorithm is not DHCV; cannot run this baseline as MMZCA")
-    zones = make_zones(cfg)
-    cluster = DataTable(cfg, zones)
-    if not callable(getattr(cluster, "_dhcv_update_cluster", None)):
-        raise RuntimeError("Your data_cluster.py lacks _dhcv_update_cluster; "
-                           "use the DHCV implementation, not the MMZCA implementation")
-    if cluster.bus_table.ids():
-        raise ValueError("DHCV requires bus-free input trace; found bus nodes")
-
-    rcap = DHCVRCAPTracker(rcap_horizon)
-    previous_valid_cm = rcap.observe(cluster, cfg)  # initial committed boundary
-    parent_switches = 0
-    ch_counts, sa_counts, cm_counts = [], [], []
-    valid_cm_counts, invalid_cm_counts = [], []
-    ch_pcts, sa_pcts, hop_means = [], [], []
-    cm_observations = 0
-    begin = time.perf_counter()
-
+    if getattr(cfg,'algorithm','').upper() != 'VMASC':
+        raise ValueError('Wrong algorithm configuration for VMaSC')
+    cluster = DataTable(cfg, make_zones(cfg))
+    if not hasattr(cluster,'_vmasc'):
+        raise RuntimeError('data_cluster.py missing VMaSC protocol integration')
+    rcap = RCAPTracker(rcap_horizon)
+    rcap.observe(cluster,cfg)
+    chs=[]; sas=[]; cms=[]; valid_cm=[]; invalid_cm=[]; isol=[]; se=[]; ins=[]
+    ch_pct=[];sa_pct=[];cm_pct=[];hop_means=[]
+    cm_obs=0; total_area_time=0;total_cm_time=0; total_valid_cm_time=0
+    root_parent_switches=0
+    previous={(i):(st.get('root_ch'),st.get('parent_node')) for i in cluster.veh_table.ids()
+              if (st:=cluster.veh_table.values(i)).get('vmasc_state')=='CM'
+              and st.get('root_connection_valid')}
+    begin=time.perf_counter()
     for i in range(int(cfg.iter)):
-        pre_states = cluster._snapshot_tvct_states()
+        pre_states=cluster._snapshot_tvct_states()
         cluster.update(cfg)
         cluster.update_cluster(cluster.veh_table.ids(), cfg)
-        cluster.stand_alones_cluster(cfg)  # no-op for DHCV
-        cluster.update_kernels(cfg)       # no-op for DHCV
-        cluster.record_mmzca_stability()  # same metric definitions across baselines
+        cluster.stand_alones_cluster(cfg)   # VMaSC no-op
+        cluster.update_kernels(cfg)         # VMaSC no-op
+        cluster.record_mmzca_stability()
         cluster.update_tvct(pre_states)
-
-        observations = tick_metrics(cluster, cfg)
-        ch_counts.append(len(cluster.all_chs))
-        sa_counts.append(len(cluster.stand_alone))
-        cm_counts.append(observations["cm_count"])
-        valid_cm_counts.append(observations["valid_cm_count"])
-        invalid_cm_counts.append(observations["invalid_cm_count"])
-        if observations["ch_percent"] is not None:
-            ch_pcts.append(observations["ch_percent"])
-            sa_pcts.append(observations["sa_percent"])
-        if observations["average_hops"] is not None:
-            hop_means.append(observations["average_hops"])
-            cm_observations += observations["valid_cm_count"]
-
-        current_valid_cm = rcap.observe(cluster, cfg)
-        parent_switches += sum(
-            previous_valid_cm[vid][0] == root_key and
-            previous_valid_cm[vid][1] != parent
-            for vid, (root_key, parent) in current_valid_cm.items()
-            if vid in previous_valid_cm
-        )
-        previous_valid_cm = current_valid_cm
-
-        if (i + 1) % progress_every == 0 or (i + 1) == cfg.iter:
-            print(f"    tick {i + 1}/{cfg.iter} (SUMO index {cluster.time})", flush=True)
-
-    execution_time = time.perf_counter() - begin
-    if hasattr(cluster, "_mmzca_stability_summary"):
-        stability = cluster._mmzca_stability_summary()
-        base_vcsm = stability["vcsm"]
-        vcsm_r = stability["vcsm_r"]
-        vcsm_cm = stability["vcsm_cm"]
-    else:
-        base_vcsm = cluster.vcsm(cfg)
-        vcsm_r = cluster.vcsm_r(cfg)
-        vcsm_cm = cluster.vcsm_cm(cfg)
-
-    rc_value, rc_numerator, rc_denominator = rcap.result()
-    tvct = list(cluster.tvct_history)
-    result = {
-        "dataset": dataset, "veh_trans_range": tr,
-        "start_time": start,
-        "clustering_algorithm": "DHCV", "routing_algorithm": "None",
-        "h_max": int(cfg.dhcv_d), "run_length": int(cfg.iter),
-        "rcap_horizon_seconds": rcap_horizon,
-        "n_vehs": len(cluster.veh_table.ids()), "n_buses": len(cluster.bus_table.ids()),
-        "avg_chs": float(np.mean(ch_counts)) if ch_counts else None,
-        "avg_stand_alones": float(np.mean(sa_counts)) if sa_counts else None,
-        "execution_time": execution_time,
-        "average_hops": float(np.mean(hop_means)) if hop_means else None,
-        "ticks_with_cms": len(hop_means), "cm_tick_observations": cm_observations,
-        "avg_ch_percentage": float(np.mean(ch_pcts)) if ch_pcts else None,
-        "avg_sa_percentage": float(np.mean(sa_pcts)) if sa_pcts else None,
-        "avg_cm_count": float(np.mean(cm_counts)) if cm_counts else None,
-        "avg_valid_cm_count": float(np.mean(valid_cm_counts)) if valid_cm_counts else None,
-        "avg_invalid_cm_count": float(np.mean(invalid_cm_counts)) if invalid_cm_counts else None,
-        "dhcv_same_root_parent_switches": int(parent_switches),
-        "same_root_parent_switches_per_second": parent_switches / float(cfg.iter),
-        "dhcv_renewals": int(getattr(cluster, "dhcv_renewals", 0)),
-        "dhcv_vi_recoveries": int(getattr(cluster, "dhcv_vi_recoveries", 0)),
-        "dhcv_ch_to_cm_changes": int(getattr(cluster, "dhcv_ch_to_cm_changes", 0)),
-        "avg_tvct": float(np.mean(tvct)) if tvct else None,
-        "total_tvct": int(sum(tvct)),
-        "stability_evaluation": base_vcsm,
-        "RCAP": rc_value, "RCAP_numerator": rc_numerator,
-        "RCAP_denominator": rc_denominator,
-    }
-    result.update(extract_required_metric_fields(vcsm_r, VCSMR_FIELDS, "VCSM_R"))
-    result.update(extract_required_metric_fields(vcsm_cm, VCSMCM_FIELDS, "VCSM_CM"))
-    if set(result) != set(RESULT_FIELDS):
-        raise RuntimeError(f"Result columns mismatch: {set(result) ^ set(RESULT_FIELDS)}")
-    del cluster
+        m=tick_metrics(cluster,cfg)
+        chs.append(m['ch_count']); sas.append(m['sa_count']);cms.append(m['cm_count'])
+        valid_cm.append(m['valid_cm_count']);invalid_cm.append(m['invalid_cm_count'])
+        isol.append(m['iso_ch_count']);se.append(m['se_count']);ins.append(m['in_count'])
+        total_area_time+=m['n_area'];total_cm_time+=m['cm_count'];total_valid_cm_time+=m['valid_cm_count']
+        if m['ch_percent'] is not None:
+            ch_pct.append(m['ch_percent']);sa_pct.append(m['sa_percent']);cm_pct.append(m['cm_percent'])
+        if m['average_hops'] is not None:
+            hop_means.append(m['average_hops']);cm_obs+=m['valid_cm_count']
+        current={(vid):(st.get('root_ch'),st.get('parent_node'))
+                 for vid in cluster.veh_table.ids()
+                 if (st:=cluster.veh_table.values(vid)).get('vmasc_state')=='CM'
+                 and st.get('root_connection_valid')}
+        root_parent_switches += sum(i in previous and previous[i][0]==now[0]
+                                    and previous[i][1]!=now[1]
+                                    for i,now in current.items())
+        previous=current
+        rcap.observe(cluster,cfg)
+        if (i+1)%progress_every==0 or i+1==cfg.iter:
+            print(f'    tick {i+1}/{cfg.iter} (SUMO index {cluster.time})',flush=True)
+    seconds=time.perf_counter()-begin
+    stability=cluster._mmzca_stability_summary()
+    rc_value,rc_num,rc_den=rcap.result()
+    engine=cluster._vmasc
+    result=dict(dataset=dataset,veh_trans_range=tr,start_time=start,
+                clustering_algorithm='VMASC',routing_algorithm='None',
+                h_max=cfg.h_max,run_length=cfg.iter,rcap_horizon_seconds=rcap_horizon,
+                n_vehs=len(cluster.veh_table.ids()),n_buses=len(cluster.bus_table.ids()),
+                avg_chs=float(np.mean(chs)) if chs else None,
+                avg_stand_alones=float(np.mean(sas)) if sas else None,
+                execution_time=seconds,
+                average_hops=float(np.mean(hop_means)) if hop_means else None,
+                ticks_with_cms=len(hop_means),cm_tick_observations=cm_obs,
+                avg_ch_percentage=float(np.mean(ch_pct)) if ch_pct else None,
+                avg_sa_percentage=float(np.mean(sa_pct)) if sa_pct else None,
+                avg_cm_count=float(np.mean(cms)) if cms else None,
+                avg_cm_percentage=float(np.mean(cm_pct)) if cm_pct else None,
+                cm_vehicle_time_coverage=(total_cm_time/total_area_time if total_area_time else None),
+                valid_cm_vehicle_time_coverage=(total_valid_cm_time/total_area_time if total_area_time else None),
+                avg_valid_cm_count=float(np.mean(valid_cm)) if valid_cm else None,
+                avg_invalid_cm_count=float(np.mean(invalid_cm)) if invalid_cm else None,
+                avg_iso_chs=float(np.mean(isol)) if isol else None,
+                avg_se_vehicles=float(np.mean(se)) if se else None,
+                avg_in_vehicles=float(np.mean(ins)) if ins else None,
+                vmasc_same_root_parent_switches=root_parent_switches,
+                same_root_parent_switches_per_second=root_parent_switches/float(cfg.iter),
+                vmasc_joins=engine.joins,vmasc_merges=engine.merges,
+                vmasc_ch_elections=engine.ch_elections,
+                vmasc_se_retries=engine.se_retries,
+                stability_evaluation=stability['vcsm'],
+                RCAP=rc_value,RCAP_numerator=rc_num,RCAP_denominator=rc_den)
+    result.update(extract_required_metric_fields(stability['vcsm_r'],VCSMR_FIELDS,'VCSM_R'))
+    result.update(extract_required_metric_fields(stability['vcsm_cm'],VCSMCM_FIELDS,'VCSM_CM'))
+    if set(result)!=set(RESULT_FIELDS):
+        raise RuntimeError(f'VMaSC output schema mismatch: {set(result)^set(RESULT_FIELDS)}')
     return result
 
 
@@ -585,9 +526,9 @@ def save_combined_and_cis(output_dir, results, args):
 
 
 def fixed_configuration_snapshot(config):
-    """Record non-swept DHCV parameters so --resume cannot mix settings."""
+    """Record non-swept MMZCA parameters so --resume cannot mix settings."""
     excluded = {"sumo_trace", "sumo_edge", "sumo_node", "fcd", "times",
-                "veh_trans_range", "start_time", "iter", "h_max", "dhcv_d"}
+                "veh_trans_range", "start_time", "iter", "h_max"}
     snapshot = {}
     for name, value in sorted(vars(config).items()):
         if name in excluded:
@@ -607,36 +548,32 @@ def fixed_configuration_snapshot(config):
     return snapshot
 
 
-def experiment_settings(args, traffic_root, d, base_config):
-    dhcv_parameters = {name: getattr(base_config, name, None) for name in (
-        "dhcv_d", "dhcv_ri", "dhcv_vi", "dhcv_alpha", "dhcv_beta",
-        "dhcv_k", "dhcv_lsr_mps", "dhcv_direction_tolerance_deg",
-        "dhcv_threshold_mode", "dhcv_isolated_policy")}
+def experiment_settings(args, traffic_root, hmax, base_config):
     return {
-        "algorithm": "DHCV", "clustering_only": True, "sequential": True,
+        "algorithm": "VMASC", "clustering_only": True, "sequential": True,
         "datasets": args.datasets, "transmission_ranges_m": args.transmission_ranges,
         "run_length": args.run_length, "num_runs": args.num_runs,
         "first_start": args.first_start, "start_step": args.start_step,
         "start_times": [args.first_start + i * args.start_step for i in range(args.num_runs)],
-        "h_max": d, "dhcv_d": d, "dhcv_parameters": dhcv_parameters,
-        "rcap_horizon_seconds": args.rcap_horizon,
+        "h_max": hmax, "rcap_horizon_seconds": args.rcap_horizon,
+        "vmasc_source": "Ucar et al. IEEE TVT 65(4), 2016, Section III, Algorithm 1, Table V",
+        "vmasc_ideal_beacon_model": "1s FCD tick; reliable VIB and JOIN exchange at every observed tick; no radio loss",
+        "vmasc_model_version": 1,
         "ci_level": DEFAULT_CI_LEVEL, "ci_method": args.ci_method,
         "bootstrap_replicates": args.bootstrap_replicates,
         "bootstrap_block_windows": args.bootstrap_block_windows,
         "random_seed": args.seed, "traffic_root": str(traffic_root),
         "fixed_config": fixed_configuration_snapshot(base_config),
         "result_columns": list(RESULT_FIELDS),
-        "average_hops_definition": "Mean across ticks with physically root-connected CMs of their mean committed DHCV hop_count; VI-grace disconnected CMs excluded; not packet-routing hops",
-        "avg_ch_percentage_definition": "Mean across ticks with in-area ordinary vehicles of 100*in-area CHs/in-area ordinary vehicles",
-        "avg_sa_percentage_definition": "Mean across ticks with in-area ordinary vehicles of 100*in-area SAs/in-area ordinary vehicles",
-        "avg_cm_count_definition": "Mean number of in-area DHCV CM-role vehicles, including temporarily disconnected VI-grace CMs",
-        "RCAP_definition": "Presence throughout [t-Ts,t], valid physically root-connected CM of the same observed DHCV root incarnation at all ticks; same-root parent changes allowed",
-        "RCAP_incarnation_tracking": "Independent measurement-only root epochs advance at committed-tick CH activation; DHCV does not use MMZCA kernel_root_incarnation",
-        "dhcv_renewals_definition": "Number of whole-network DHCV elections including initial formation, as counted by DHCV DataTable",
-        "dhcv_same_root_parent_switches_definition": "Consecutive committed-tick, physically valid CM parent changes retaining identical root and root incarnation",
-        "n_vehs_definition": "Number of active ordinary vehicles at final tick, as in MMZCA runner",
+        "average_hops_definition": "Mean over ticks with CMs of the tick-wise mean committed CM-to-root hop_count, not packet routing hops",
+        "avg_ch_percentage_definition": "Mean over ticks with in-area ordinary vehicles of 100*in-area CHs/in-area ordinary vehicles",
+        "avg_sa_percentage_definition": "Mean over ticks with in-area ordinary vehicles of 100*in-area SAs/in-area ordinary vehicles",
+        "role_mapping": "VMaSC IN/SE => unclustered (SA) for common metrics; ISO_CH => CH (also separately counted)",
+        "vmasc_design_note": "VMaSC state machine implemented; no simulated IEEE 802.11p collisions, HELLO losses, JOIN timeouts or LTE routing",
+        "RCAP_definition": "At time t, eligible iff present in-area at every committed tick in [t-Ts,t]; success iff valid physically root-connected CM under the same root ID and root incarnation at every such tick, permitting same-root parent changes",
+        "n_vehs_definition": "Active vehicles at the final tick, as in launcher.py",
         "ci_caveat": (f"Starts overlap ({args.run_length}-tick windows with "
-                      f"{args.start_step}-tick stride). Block-bootstrap CIs "
+                      f"{args.start_step}-tick stride). Block bootstrap CIs "
                       "describe within-trace variability, not independent-seed "
                       "replication uncertainty."),
     }
@@ -649,7 +586,7 @@ def main():
     if min(args.transmission_ranges) <= 0:
         raise ValueError("Transmission ranges must be positive")
     if args.run_length < 2 or args.num_runs < 1 or args.first_start < 0 or args.start_step < 1:
-        raise ValueError("Invalid run-length, num-runs, first-start or start-step")
+        raise ValueError("Invalid run-length, num-runs, start-time or start-step")
     if not 1 <= args.rcap_horizon < args.run_length:
         raise ValueError("RCAP horizon must be >=1 and shorter than run length")
     if args.bootstrap_replicates < 100 or args.bootstrap_block_windows < 1:
@@ -662,36 +599,30 @@ def main():
         os.environ.get("VANET_TRAFFIC_DATA", str(project_root.parent / "traffic_data"))))
     traffic_root = traffic_root.expanduser().resolve()
     base = load_base_config(traffic_root)
-    if not hasattr(base, "dhcv_d"):
-        raise RuntimeError("Your options/constants.py does not define DHCV settings. "
-                           "Use the DHCV baseline's options/constants.py")
-    base.algorithm = "DHCV"
-    d = int(args.dhcv_d if args.dhcv_d is not None else base.dhcv_d)
-    if d < 1:
-        raise ValueError("DHCV D must be >=1")
-    base.dhcv_d = d
-    base.h_max = d  # shared committed-path validator and metric depth convention
-    for argument, name in ((args.dhcv_ri, "dhcv_ri"), (args.dhcv_vi, "dhcv_vi"),
-                           (args.dhcv_threshold_mode, "dhcv_threshold_mode"),
-                           (args.dhcv_isolated_policy, "dhcv_isolated_policy")):
-        if argument is not None:
-            setattr(base, name, argument)
-    if int(base.dhcv_vi) < 1 or int(base.dhcv_ri) < 1:
-        raise ValueError("DHCV RI and VI must be positive")
-
+    hmax = int(args.h_max if args.h_max is not None else 3)
+    base.algorithm = 'VMASC'
+    base.vmasc_hops = hmax
+    base.h_max = hmax
+    base.vmasc_max_member_ch = args.vmasc_max_member_ch
+    base.vmasc_max_member_cm = args.vmasc_max_member_cm
+    base.vmasc_direction_tolerance_deg = args.vmasc_direction_tolerance_deg
+    for key in ('in','se','ch','cm','merge','iso_ch'):
+        setattr(base,'vmasc_'+key+'_timer',getattr(args,'vmasc_'+key+'_timer'))
+    if not 1 <= hmax <= 3:
+        raise ValueError("For a paper-parameter comparison use --h-max 1, 2, or 3")
     output_dir = (args.output_dir if args.output_dir else
                   project_root / "simulation_results" /
-                  f"DHCV_final_D{d}_{args.run_length}ticks")
+                  f"VMASC_TVT2016_Hmax{hmax}_{args.run_length}ticks")
     output_dir = output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    settings = experiment_settings(args, traffic_root, d, base)
+    settings = experiment_settings(args, traffic_root, hmax, base)
     settings_file = output_dir / "experiment_metadata.json"
     if settings_file.exists():
         with settings_file.open("r", encoding="utf-8") as f:
             previous = json.load(f)
         if previous != settings:
             raise ValueError("Output folder belongs to a different experiment. "
-                             "Use --output-dir for new settings. Do not mix CSVs.")
+                             "Use --output-dir for the new settings. Do not mix CSVs.")
         if not args.resume and list(output_dir.glob("results_*_TR*_start*.csv")):
             raise ValueError("Previous results exist. Use --resume or a fresh --output-dir.")
     else:
@@ -704,7 +635,7 @@ def main():
     completed, failed = [], []
     jobs = [(dataset, tr, start) for dataset in args.datasets
             for tr in args.transmission_ranges for start in starts]
-    print(f"DHCV FINAL / sequential; D={d}; RI={base.dhcv_ri}; VI={base.dhcv_vi}; RCAP horizon={args.rcap_horizon}s")
+    print(f"VMASC TVT2016 / sequential; H_max={hmax}; RCAP horizon={args.rcap_horizon}s")
     print(f"Datasets={args.datasets}, TR={args.transmission_ranges}, "
           f"windows={len(starts)}, updates/window={args.run_length}; jobs={len(jobs)}")
     print(f"Results: {output_dir}", flush=True)
@@ -720,27 +651,30 @@ def main():
                 count += 1
                 out_path = result_path(output_dir, dataset, tr, start)
                 expected = {"dataset": dataset, "veh_trans_range": tr,
-                            "start_time": start, "h_max": d,
+                            "start_time": start, "h_max": hmax,
                             "run_length": args.run_length,
                             "rcap_horizon_seconds": args.rcap_horizon,
-                            "clustering_algorithm": "DHCV", "routing_algorithm": "None"}
+                            "clustering_algorithm": "VMASC", "routing_algorithm": "None"}
                 existing = load_existing_result(out_path, expected) if args.resume else None
                 if existing is not None:
                     completed.append(existing)
                     print(f"[{count}/{len(jobs)}] SKIP {dataset} TR={tr} start={start}", flush=True)
                     continue
                 cfg = copy.copy(template)
-                cfg.veh_trans_range = tr
-                cfg.dhcv_d = d
-                cfg.h_max = d
-                cfg.algorithm = "DHCV"
+                cfg.veh_trans_range = tr  # launcher updates vehicle TR only
+                cfg.h_max = hmax
+                cfg.vmasc_hops = hmax
+                cfg.algorithm = 'VMASC'
                 cfg.iter = args.run_length
                 cfg.start_time = start
+                if hasattr(cfg, "kernel_max_edge_range_m"):
+                    cfg.kernel_max_edge_range_m = max(float(cfg.veh_trans_range),
+                                                      float(cfg.bus_trans_range))
                 trial_seed = fixed_seed(args.seed, dataset, tr, start)
                 random.seed(trial_seed)
                 np.random.seed(trial_seed)
                 print(f"[{count}/{len(jobs)}] RUN {dataset} TR={tr} "
-                      f"start={start} D={d}", flush=True)
+                      f"start={start} H_max={hmax}", flush=True)
                 try:
                     result = run_one_job(cfg, dataset, tr, start,
                                          args.rcap_horizon, args.progress_every)

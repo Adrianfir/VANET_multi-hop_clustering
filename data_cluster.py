@@ -182,6 +182,8 @@ class DataTable:
         # first stability sample; otherwise a fictitious SA episode is added.
         if getattr(config, 'algorithm', 'MMZCA').upper() == 'DHCV':
             self._dhcv_form_initial(config)
+        elif getattr(config, 'algorithm', '').upper() == 'VMASC':
+            self._vmasc_initialize(config)
         self.record_mmzca_stability()
 
     @staticmethod
@@ -203,6 +205,8 @@ class DataTable:
         return zones.zoning_mode + '_zone' + str(r * zones.n_cols + c)
 
     def update(self, config):
+        if getattr(config, 'algorithm', '').upper() == 'VMASC':
+            return self._vmasc_update_mobility(config)
         """
         Update bus_table and veh_table for the next timestep.
 
@@ -779,6 +783,8 @@ class DataTable:
         return switches
 
     def update_cluster(self, veh_ids, config):
+        if getattr(config, 'algorithm', '').upper() == 'VMASC':
+            return self._vmasc.step(self.time)
         if getattr(config, 'algorithm', 'MMZCA').upper() == 'DHCV':
             return self._dhcv_update_cluster(config)
         """Maintain root-connected MMZCA trees; then join unresolved SAs.
@@ -875,6 +881,64 @@ class DataTable:
     # stability metrics, TVCT logic and vehicle/zone tables remain in place.
     # ----------------------------------------------------------------------
 
+    # ----------------------------------------------------------------------
+    # VMaSC: distinct IEEE TVT 2016 clustering-only protocol (Section III).
+    # Do not call MMZCA formation, parent optimization, or kernel functions.
+    # ----------------------------------------------------------------------
+    def _vmasc_initialize(self, config):
+        if self.bus_table.ids():
+            raise ValueError('VMaSC baseline uses sumoTrace_no_bus_and_rsu.xml')
+        self._vmasc = uhelp.VMaSCProtocol(self, config)
+        self._vmasc.step(self.time)
+
+    def _vmasc_update_mobility(self, config):
+        """Advance SUMO FCD once without executing MMZCA maintenance.
+
+        Preserve the framework's records, zone indexes, and departure archive.
+        A former CM with a departed parent is handled by VMaSC maintenance
+        during update_cluster(), *not* by MMZCA's detach/re-election policy.
+        """
+        self.time += 1
+        util.mmzca_begin_tick()  # clears shared geographic distance cache only
+        self._tvct_events_this_tick = []
+        self.net_graph.remove_edges_from(list(self.net_graph.edges()))
+        now = set()
+        for veh in self._sumo_timesteps[self.time].childNodes[1::2]:
+            vid = veh.getAttribute('id')
+            if 'bus' in vid:
+                raise ValueError('VMaSC baseline requires vehicle-only SUMO traces')
+            now.add(vid)
+            lat, lon = float(veh.getAttribute('y')), float(veh.getAttribute('x'))
+            mu = self._mmzca_fast_zone(self.micro_zones, lat, lon)
+            me = self._mmzca_fast_zone(self.meso_zones, lat, lon)
+            ma = self._mmzca_fast_zone(self.macro_zones, lat, lon)
+            self.veh_table, self.zone_vehicles, self.zone_ch, self.stand_alone, self.zone_stand_alone = \
+                util.update_veh_table(
+                    veh, self.veh_table, mu, me, ma,
+                    self.understudied_area, self.macro_zones, config,
+                    self.zone_vehicles, self.zone_ch,
+                    self.stand_alone, self.zone_stand_alone, self.time)
+            if vid not in self.net_graph:
+                self.net_graph.add_node(vid, pos=(lat, lon))
+            else:
+                self.net_graph.nodes[vid]['pos'] = (lat, lon)
+
+        for vid in (self.veh_table.ids() - now):
+            st = self.veh_table.values(vid)
+            st['depart_time'] = self.time - 1
+            self.left_veh[vid] = st
+            self.left_veh_archive.append((vid, st))
+            self.zone_vehicles[st['macro_zone']].discard(vid)
+            self.zone_ch[st['macro_zone']].discard(vid)
+            self.zone_stand_alone[st['macro_zone']].discard(vid)
+            self.all_chs.discard(vid)
+            self.stand_alone.discard(vid)
+            self.veh_table.remove(vid)
+            self.net_graph.remove_node(vid)
+
+        # All cluster state changes and validity checks occur in
+        # _vmasc.update(self.time), called by update_cluster() next.
+
     def _dhcv_beacons(self, config):
         """Collect local one-hop WAVE-equivalent information at the current tick."""
         if self.bus_table.ids():
@@ -906,7 +970,7 @@ class DataTable:
         active, graph, rankings = self._dhcv_beacons(config)
         plan = uhelp.dhcv_form_forest(active, graph, rankings,
                                       self.veh_table, int(config.dhcv_d), self.dhcv_chains,
-                                      isolated_policy=getattr(config, 'dhcv_isolated_policy', 'sa'))
+                                      isolated_policy=getattr(config, 'dhcv_isolated_policy', 'paper_ch'))
         uhelp.dhcv_validate_forest(plan, self.dhcv_physical_graph,
                                     int(config.dhcv_d))
         uhelp.dhcv_commit_forest(self, plan, config, event_reason='dhcv_initial')
@@ -930,7 +994,7 @@ class DataTable:
         if self.time - getattr(self, 'dhcv_last_renew', self.time) >= int(config.dhcv_ri):
             plan = uhelp.dhcv_form_forest(active, graph, rankings,
                                           self.veh_table, D, self.dhcv_chains,
-                                          isolated_policy=getattr(config, 'dhcv_isolated_policy', 'sa'))
+                                          isolated_policy=getattr(config, 'dhcv_isolated_policy', 'paper_ch'))
             uhelp.dhcv_validate_forest(plan, self.dhcv_physical_graph, D)
             uhelp.dhcv_commit_forest(self, plan, config, event_reason='dhcv_renew')
             for i in active:
@@ -1010,15 +1074,16 @@ class DataTable:
                 pending, graph, rankings, self.veh_table, D,
                 self.dhcv_chains, retained_plan=plan,
                 forbidden_parents=grace,
-                isolated_policy=getattr(config, 'dhcv_isolated_policy', 'sa'))
+                isolated_policy=getattr(config, 'dhcv_isolated_policy', 'paper_ch'))
             # Count actual VI-expired topology recoveries, not the routine
             # per-tick recheck of vehicles that are still stand-alone.
             if expired:
                 self.dhcv_vi_recoveries = getattr(self, 'dhcv_vi_recoveries', 0) + 1
 
-        # Exception 3 during maintenance: a surviving CH whose last CM left
-        # must attempt CNN1's established cluster before remaining SA. Do not
-        # turn a disconnected singleton into an immortal empty CH.
+        # Exception 3 during maintenance: a childless CH first attempts
+        # CNN1's established cluster. Under the paper's CH/CM-only semantics,
+        # it remains a singleton CH if no feasible affiliation exists.
+        # 'sa' is an explicit non-paper policy for a separate comparison.
         children = {i: 0 for i in plan}
         for _, parent, _ in plan.values():
             if parent is not None:
@@ -1034,9 +1099,12 @@ class DataTable:
                     plan[head] = (root, j, d + 1)
                     children[j] += 1
                     continue
-            if getattr(config, 'dhcv_isolated_policy', 'sa') != 'paper_ch':
+            if getattr(config, 'dhcv_isolated_policy', 'paper_ch') == 'sa':
                 plan.pop(head)
 
+        if getattr(config, 'dhcv_isolated_policy', 'paper_ch') == 'paper_ch':
+            if set(plan) != active:
+                raise AssertionError('DHCV paper mode requires a CH/CM role for every active vehicle')
         uhelp.dhcv_validate_forest(plan, self.dhcv_physical_graph, D, grace)
         uhelp.dhcv_commit_forest(self, plan, config,
                                 event_reason='dhcv_maintenance', grace=grace)
@@ -1193,6 +1261,8 @@ class DataTable:
         return None if link is None else link['L']
 
     def stand_alones_cluster(self, configs):
+        if getattr(configs, 'algorithm', '').upper() == 'VMASC':
+            return  # VMaSC IN/SE/CH/ISO-CH/CM transitions occur in update_cluster.
         if getattr(configs, 'algorithm', 'MMZCA').upper() == 'DHCV':
             return  # DHCV's PCH election belongs to _dhcv_update_cluster().
         """Wait lambda, locally elect PCHs, then join the newly formed CHs.
@@ -1285,6 +1355,8 @@ class DataTable:
             uhelp.sync_node_cluster_fields(veh_id, self.veh_table, self.bus_table)
 
     def update_kernels(self, config):
+        if getattr(config, 'algorithm', '').upper() == 'VMASC':
+            return  # VMaSC does not use MMZCA micro-zone kernels.
         if getattr(config, 'algorithm', 'MMZCA').upper() == 'DHCV':
             return  # DHCV does not use MMZCA micro-zone kernels.
         """Advance MMZCA sparse micro-zone reports and sketch dissemination.

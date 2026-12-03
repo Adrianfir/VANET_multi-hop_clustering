@@ -7,8 +7,8 @@ __all__ = []
 
 
 import numpy as np
-import haversine as hs
 import utils.util as util
+hs = util.hs
 from functools import lru_cache
 
 def is_bus(node_id):
@@ -1147,224 +1147,238 @@ def dhcv_bfs(root, graph, allowed, depth_limit, cost=None):
 
 def dhcv_form_forest(active_ids, graph, pch_ranks, veh_table, depth_limit,
                      cnn_chains=None, retained_plan=None, forbidden_parents=(),
-                     isolated_policy='sa'):
-    """Resolve DHCV RelativeMax nominations into non-overlapping D-hop trees.
+                     isolated_policy='paper_ch'):
+    """Reconstruct DHCV's CNN/PCH elections as a nonoverlapping D-hop forest.
 
-    An originating vehicle's CNN chain is the *path proposal*, even when an
-    intermediate CNN independently nominated another head. The earlier
-    implementation incorrectly required every intermediate to nominate the
-    same root. This function implements the ordered PCH fallbacks (Exception 1)
-    and existing CNN1's root fallback without BFS over arbitrary network links.
+    Paper-derived rules: own PCH0, minimum-RM CNN chain, running maximum-degree
+    PCH with speed tie-break (computed by dhcv_relative_max), ordered prior
+    PCH choices, CNN1's established CH, subtree preservation (Exceptions 1-3).
 
-    `retained_plan` is used exclusively at VI recovery. Existing assignments
-    are immutable; neither a new CH election nor a path installation may
-    overwrite one of them. `forbidden_parents` includes VI-grace nodes.
+    Reconstruction choices NOT stated by the paper: simultaneous conflicting
+    PCH nominations are arbitrated deterministically (support, degree, speed,
+    ID); nodes without a feasible CNN/PCH path become singleton CHs in the
+    default CH/CM-only representation. This does not create CM coverage.
 
-    The paper does not prescribe simultaneous-message arbitration; the
-    deterministic root priority used here is based on nomination support,
-    one-hop degree, and lower speed. These are *arbitration* rules, not
-    additional selection metrics.
+    Never search arbitrary physical graph paths: all newly formed branches
+    follow one of the originating vehicle's selected CNN prefixes. Existing
+    branches may be reached through a nominated CNN node already affiliated
+    with another root (Exception 2). D-hop and no-cycle rules are enforced.
+
+    At VI maintenance, retained_plan contains the existing valid/grace forest;
+    its assignments cannot change during selective recovery. Invalid-grace
+    parents are forbidden for new attachments.
     """
-    active = set(active_ids)
-    cnn_chains = cnn_chains or {}
-    retained_plan = dict(retained_plan or {})
-    plan = dict(retained_plan)
-    locked = set(retained_plan)
+    pending_ids = set(active_ids)
+    original = dict(retained_plan or {})
+    plan = dict(original)
+    locked = set(original)
     blocked = set(forbidden_parents)
+    chain = cnn_chains or {}
     D = int(depth_limit)
     if D < 1:
         raise ValueError('DHCV requires D >= 1')
-    if not active:
+    if pending_ids & locked:
+        raise ValueError('DHCV recovery and retained assignments overlap')
+    if not pending_ids:
         return plan
-    if active & locked:
-        raise ValueError('DHCV unresolved and retained sets overlap')
+    if isolated_policy not in ('paper_ch', 'sa'):
+        raise ValueError('Invalid DHCV isolated_policy: ' + str(isolated_policy))
 
-    # A CH is eligible only if it is a current root, not an attached CM.
-    # Preference lists are ordered by decreasing degree / lower speed.
-    all_roots = set()
-    first_support = {}
-    for i in active:
-        chain = cnn_chains.get(i, (i,))
+    def degree(i):
+        return len(graph.get(i, ()))
+
+    def ordering(i):
+        st = veh_table.values(i)
+        return (-degree(i), float(st.get('speed', float('inf'))) if st else float('inf'), str(i))
+
+    support = {}
+    for i in pending_ids:
         rank = pch_ranks.get(i, (i,))
-        for root in rank:
-            if root in chain and (root in active or
-                                  (root in locked and plan[root][1] is None)):
-                all_roots.add(root)
         if rank:
-            first_support[rank[0]] = first_support.get(rank[0], 0) + 1
+            support[rank[0]] = support.get(rank[0], 0) + 1
 
-    def root_order(root):
-        state = veh_table.values(root)
-        return (-first_support.get(root, 0),
-                -len(graph.get(root, ())),
-                float(state['speed']) if state else float('inf'), str(root))
+    def root_order(i):
+        return (-support.get(i, 0),) + ordering(i)
 
-    def stage_chain(i, root):
-        """Try the path that *i* selected, without altering the global plan."""
-        chain = cnn_chains.get(i, (i,))
-        if root not in chain:
+    def propose_prefix(origin, anchor, allow_new_root):
+        """Tentatively install the OWN CNN prefix up to anchor, atomically.
+
+        The anchor may already be a CH OR an attached CM; in the second case
+        its existing root is inherited, implementing Exception 2 where a
+        preferred PCH is itself a member of another D-hop cluster.
+        """
+        nodes = chain.get(origin, (origin,))
+        if not nodes or anchor not in nodes:
             return None
-        path = list(chain[:chain.index(root) + 1])
-        if len(path) - 1 > D:
+        prefix = list(nodes[:nodes.index(anchor) + 1])
+        if len(prefix) - 1 > D:
             return None
-        if any(a not in graph.get(b, ()) for a, b in zip(path, path[1:])):
+        if any(v not in graph.get(u, ()) for u, v in zip(prefix, prefix[1:])):
             return None
         proposed = {}
-        if root in plan:
-            if plan[root] != (root, None, 0):
+        if anchor in plan:
+            root = plan[anchor][0]
+            # Grace nodes are never acceptable targets for new affiliations.
+            if anchor in blocked:
                 return None
-        elif root in active:
-            proposed[root] = (root, None, 0)
+        elif allow_new_root and anchor in pending_ids and anchor not in blocked:
+            root = anchor
+            proposed[anchor] = (anchor, None, 0)
         else:
             return None
-        # Backward along the originating vehicle's selected CNN hops.
-        for pos in range(len(path) - 2, -1, -1):
-            node, parent = path[pos], path[pos + 1]
+        for idx in range(len(prefix) - 2, -1, -1):
+            node, parent = prefix[idx], prefix[idx+1]
             if parent in blocked:
                 return None
-            parent_state = proposed.get(parent, plan.get(parent))
-            if parent_state is None or parent_state[0] != root:
+            ps = proposed.get(parent, plan.get(parent))
+            if ps is None or ps[0] != root:
                 return None
-            depth = parent_state[2] + 1
-            if depth > D:
+            dep = ps[2] + 1
+            if dep > D:
                 return None
             if node in plan:
-                existing = plan[node]
-                if existing[0] != root:
+                # Existing committed assignments are immutable; they may have
+                # a different parent path, but must reach the same root.
+                if plan[node][0] != root:
                     return None
-                # An already-connected relay need not point to this specific
-                # CNN edge; its committed route is already root-connected.
-                if existing[2] > D:
-                    return None
-            elif node in active:
-                proposed[node] = (root, parent, depth)
+            elif node in pending_ids:
+                proposed[node] = (root, parent, dep)
             else:
                 return None
-        if root not in plan and not any(x != root for x in proposed):
-            return None  # do not create a childless head
-        if i not in plan and i not in proposed:
+        if origin in plan or origin not in proposed:
+            return None
+        # Do not elect a root with no CM at the proposal stage. Exception 3
+        # and the terminal CH/CM singleton convention handle that case later.
+        if anchor not in plan and len(proposed) == 1:
             return None
         return proposed
 
-    # During selective VI repair, try already-established CHs before electing
-    # any new CH. A retained CM can only be reused as a parent when explicitly
-    # reached through CNN1 fallback, never promoted to root.
-    retained_roots = {i for i, (_, p, _) in retained_plan.items() if p is None}
-    for pass_num in range(max((len(pch_ranks.get(i, ())) for i in active), default=0)):
-        for root in sorted(all_roots, key=lambda r: (
-                0 if r in retained_roots else 1, root_order(r))):
-            candidates = sorted((i for i in active if i not in plan and
-                                 root in pch_ranks.get(i, ()) and
-                                 pch_ranks[i].index(root) == pass_num and
-                                 root in cnn_chains.get(i, ())),
-                                key=lambda i: (cnn_chains[i].index(root), str(i)))
-            for i in candidates:
-                proposed = stage_chain(i, root)
-                if proposed:
-                    plan.update(proposed)
+    # First try distinct PCH history entries in the published preference
+    # order. A nominated candidate already affiliated as a CM can be an
+    # anchor; earlier versions incorrectly demanded it be an unassigned CH.
+    rounds = max((len(pch_ranks.get(i, (i,))) for i in pending_ids), default=0)
+    for preference_index in range(rounds):
+        pool = []
+        for i in pending_ids - set(plan):
+            ranks = pch_ranks.get(i, (i,))
+            if preference_index >= len(ranks):
+                continue
+            candidate = ranks[preference_index]
+            if candidate not in chain.get(i, ()):
+                continue
+            pool.append((candidate, i))
+        pool.sort(key=lambda pair: (0 if pair[0] in plan else 1,
+                                     root_order(pair[0]),
+                                     len(chain.get(pair[1], ())), str(pair[1])))
+        for candidate, i in pool:
+            if i in plan:
+                continue
+            proposed = propose_prefix(i, candidate, allow_new_root=True)
+            if proposed:
+                plan.update(proposed)
 
-    # Exception 1 (final step): the CH of CNN1 is used if PCH1 / PCH2 ...
-    # could not be connected by the selected chain within D hops.
-    # The paper does not authorize arbitrary neighbor BFS in this step.
-    for _ in range(D):
-        changed = False
-        for i in sorted(active - plan.keys()):
-            chain = cnn_chains.get(i, (i,))
-            if len(chain) < 2:
+    # Exception 1: reach the CH of the already-attached CNN1. Repeat because
+    # the preceding iteration may have just installed a different CNN branch.
+    for _ in range(D + 1):
+        any_change = False
+        for i in sorted(pending_ids - set(plan)):
+            path = chain.get(i, (i,))
+            if len(path) < 2:
                 continue
-            j = chain[1]
-            if j in blocked or j not in plan or j not in graph.get(i, ()):
-                continue
-            root, _, parent_depth = plan[j]
-            if parent_depth + 1 <= D:
-                plan[i] = (root, j, parent_depth + 1)
-                changed = True
-        if not changed:
+            j = path[1]
+            if j in plan and j not in blocked and j in graph.get(i, ()):
+                r, _, dep = plan[j]
+                if dep + 1 <= D:
+                    plan[i] = (r, j, dep + 1)
+                    any_change = True
+        if not any_change:
             break
 
-    # Exception 3: when a nominated childless CH cannot attract a member,
-    # first try to become a CM of CNN1 (or CNN1's root). If both endpoints
-    # remain unresolved, CNN1 may become a CH with the former CH as member.
-    # Neither endpoint is made a CH when no admissible CNN1 exists (SA is a
-    # framework convention, not an explicit role in the WCNC paper).
-    for i in sorted(active - plan.keys(), key=root_order):
+    # Exception 3: childless root / otherwise unresolved node attempts CNN1.
+    # If CNN1 is also unresolved, the paper does not specify arbitration;
+    # deterministically elect CNN1, rather than making two isolated CHs.
+    for i in sorted(pending_ids - set(plan), key=root_order):
         if i in plan:
             continue
-        chain = cnn_chains.get(i, (i,))
-        if len(chain) < 2:
+        path = chain.get(i, (i,))
+        if len(path) < 2:
             continue
-        j = chain[1]
+        j = path[1]
         if j in blocked or j not in graph.get(i, ()):
             continue
         if j in plan:
-            root, _, dep = plan[j]
+            r, _, dep = plan[j]
             if dep + 1 <= D:
-                plan[i] = (root, j, dep + 1)
-        elif j in active:
-            # Retain CH/CM distinction without promoting all isolated nodes.
+                plan[i] = (r, j, dep + 1)
+        elif j in pending_ids:
             plan[j] = (j, None, 0)
             plan[i] = (j, j, 1)
 
-    # Exception 2: a vehicle elected CH locally may itself have selected a
-    # CH in another already-formed cluster. It and its entire existing branch
-    # can change to CM only if the resulting maximum depth does not exceed D.
-    # This operation is forbidden for retained VI clusters (maintenance must
-    # not change valid assignments before RI).
-    for head in sorted(active & plan.keys(), key=root_order):
-        if head in locked or plan[head][1] is not None:
-            continue
-        choices = pch_ranks.get(head, ())
-        if not choices or choices[0] == head:
-            continue
-        chain = cnn_chains.get(head, (head,))
-        if len(chain) < 2:
-            continue
-        immediate = chain[1]
-        if immediate not in plan or immediate in blocked or immediate not in graph.get(head, ()):
-            continue
-        new_root, _, pd = plan[immediate]
-        if new_root == head:
-            continue
-        subtree = [node for node in plan if plan[node][0] == head]
-        if pd + 1 + max(plan[node][2] for node in subtree) > D:
-            continue
-        for node in subtree:
-            _, p, old_depth = plan[node]
-            plan[node] = (new_root, immediate if node == head else p,
-                          pd + 1 + old_depth)
-
-    # Do not leave a root without any CM; follow Exception 3 first, then
-    # leave it unresolved if CNN1 cannot admit it without creating a cycle.
-    for head in sorted(active & plan.keys()):
-        if head in locked or plan[head][1] is not None:
-            continue
-        if any(root == head and p is not None for root, p, _ in plan.values()):
-            continue
-        chain = cnn_chains.get(head, (head,))
-        j = chain[1] if len(chain) > 1 else None
-        if j in plan and j not in blocked and j in graph.get(head, ()):
-            other_root, _, depth = plan[j]
-            if other_root != head and depth + 1 <= D:
-                plan[head] = (other_root, j, depth + 1)
-                continue
-        plan.pop(head)
-
-    # The WCNC paper defines only CH and CM; the original user framework also
-    # supports SAs. `paper_ch` represents otherwise-uncovered singletons as CH
-    # to satisfy the D-hop dominating-set interpretation. `sa` (default)
-    # leaves them unclustered, matching the existing MMZCA reporting convention.
+    # Paper states every vehicle is CH or CM within D hops. If no admissible
+    # path remains, use a singleton CH, explicitly a reconstruction decision.
+    # With 'sa' we omit these isolated nodes for a non-paper ablation only.
     if isolated_policy == 'paper_ch':
-        for i in sorted(active - plan.keys()):
+        for i in sorted(pending_ids - set(plan)):
             plan[i] = (i, None, 0)
-    elif isolated_policy != 'sa':
-        raise ValueError('Unknown DHCV isolated-node policy: ' + str(isolated_policy))
 
-    # In particular, no retained member may be implicitly re-elected as CH.
+    def children_of(head):
+        return [i for i, (root, parent, _) in plan.items()
+                if root == head and i != head]
+
+    # Reconcile all newly created singleton CHs. The earlier construction
+    # made this pass *before* representing unresolved nodes, so it could miss
+    # valid CNN1->CH affiliations and leave too many singleton CHs.
+    # Every successful merge strictly lowers the number of roots.
+    for _ in range(len(pending_ids) + 1):
+        merged = False
+        roots = sorted((i for i in pending_ids if i in plan and plan[i] == (i, None, 0)),
+                       key=root_order)
+        # Childless CHs first (Exception 3); then CH/CM collision resolution
+        # (Exception 2) if a nominated head prefers another cluster.
+        roots.sort(key=lambda h: (bool(children_of(h)), root_order(h)))
+        for head in roots:
+            if head not in plan or plan[head] != (head, None, 0) or head in locked:
+                continue
+            path = chain.get(head, (head,))
+            if len(path) < 2:
+                continue
+            j = path[1]
+            if j not in plan or j in blocked or j not in graph.get(head, ()):
+                continue
+            other_root, _, parent_depth = plan[j]
+            if other_root == head:
+                continue
+            members = children_of(head)
+            if members and (not pch_ranks.get(head) or pch_ranks[head][0] == head):
+                # Only Exception 3 permits unconditional childless CH demotion;
+                # whole-tree Exception 2 requires a different nominated PCH.
+                continue
+            subtree = [head] + members
+            if any(n in locked for n in subtree) or j in subtree:
+                continue
+            max_rel_depth = max(plan[n][2] for n in subtree)
+            if parent_depth + 1 + max_rel_depth > D:
+                continue
+            # Atomically reparent the entire subtree; existing parent links
+            # remain physical and root depths are translated uniformly.
+            for n in subtree:
+                _, old_parent, depth = plan[n]
+                plan[n] = (other_root, j if n == head else old_parent,
+                           parent_depth + 1 + depth)
+            merged = True
+            break  # recompute children and root ordering after each merge
+        if not merged:
+            break
+    else:
+        raise AssertionError('DHCV reconciliation did not terminate')
+
     for i in locked:
-        if plan.get(i) != retained_plan[i]:
-            raise AssertionError('DHCV VI recovery overwrote retained assignment ' + str(i))
-    if set(plan) - (active | locked):
-        raise AssertionError('DHCV forest assigned a noneligible vehicle')
+        if plan.get(i) != original[i]:
+            raise AssertionError('DHCV VI recovery modified a retained node ' + str(i))
+    if set(plan) - (pending_ids | locked):
+        raise AssertionError('DHCV forest included an unexpected node')
+    if isolated_policy == 'paper_ch' and not pending_ids <= set(plan):
+        raise AssertionError('Unassigned active node in CH/CM-only mode')
     return plan
 
 
@@ -1579,3 +1593,476 @@ def dhcv_commit_forest(cluster, plan, config, *, event_reason='dhcv_renew', grac
     for i in cluster.bus_table.ids():
         cluster.zone_ch[cluster.bus_table.values(i)['macro_zone']].add(i)
     cluster._mmzca_log_tvct_transitions(previous, event_reason)
+
+
+# ---------------------------------------------------------------------------
+# VMaSC state machine: Section III / Algorithm 1, IEEE TVT 65(4), 2016.
+# ---------------------------------------------------------------------------
+from collections import deque as _vmasc_deque
+import math as _vmasc_math
+
+
+class VMaSCProtocol:
+    """Clustering-only VMaSC, with real CH/CM/SE/IN/ISO-CH states.
+
+    The original 802.11p MAC/PHY and HELLO/JOIN packet successes are *not*
+    simulated here. With a one-second SUMO trace, beacon information is
+    delivered reliably at a tick boundary; JOIN_REQ/JOIN_RESP are accepted
+    immediately if hop and capacity constraints are satisfied. The published
+    state machine, timer durations, preference ordering, and merge feasibility
+    are retained. See README for what cannot be faithfully recovered from FCD.
+    """
+
+    def __init__(self, table, config):
+        self.table = table
+        self.config = config
+        self.graph = {}
+        self.scores = {}
+        self.epoch_serial = {}
+        self.contacts = {}
+        self.merges = 0
+        self.joins = 0
+        self.ch_elections = 0
+        self.se_retries = 0
+        self._validate_config()
+
+    def _validate_config(self):
+        c = self.config
+        if int(c.vmasc_hops) < 1:
+            raise ValueError('VMaSC MAX_HOP must be >=1')
+        if int(c.vmasc_max_member_ch) < 1 or int(c.vmasc_max_member_cm) < 1:
+            raise ValueError('VMaSC CH/CM direct child capacities must be positive')
+        for k in ('vmasc_in_timer','vmasc_se_timer','vmasc_ch_timer',
+                  'vmasc_cm_timer','vmasc_iso_ch_timer','vmasc_merge_timer'):
+            if float(getattr(c,k)) <= 0:
+                raise ValueError(k + ' must be positive')
+        if not 0 < float(c.vmasc_direction_tolerance_deg) < 180:
+            raise ValueError('vmasc_direction_tolerance_deg must be in (0,180)')
+
+    def _st(self, vid):
+        return self.table.veh_table.values(vid)
+
+    @staticmethod
+    def _reset_member(st):
+        st.update(cluster_head=False, primary_ch=None, secondary_ch=None,
+                  root_ch=None, parent_id=None, parent_node=None, hop_count=None,
+                  role='SA', root_connection_valid=False, direct_children=set(),
+                  cluster_members=set(), sub_cluster_members=set(),
+                  current_root_cost=None, current_parent_cost=None,
+                  committed_link_score=None)
+        st['kernel_root_incarnation'] = None
+
+    def _transition(self, vid, state, now):
+        st = self._st(vid)
+        old = st.get('vmasc_state')
+        if old == state:
+            return
+        st['vmasc_state'] = state
+        st['vmasc_since'] = float(now)
+        st['vmasc_attempt_after'] = float(now)
+        st['vmasc_link_lost_since'] = None
+        st['vmasc_empty_since'] = None
+        if state == 'ISO_CH':
+            # SE_BACK requires a NEWLY DISCOVERED CH/CM; a previously
+            # known, capacity-full CH is not a fresh discovery every tick.
+            # VIB covers up to MAX_HOP, not just one-hop adjacency.
+            st['vmasc_seen_vib'] = (set(self._multi_hop(vid, int(self.config.vmasc_hops)))
+                                    - {vid}) if self.graph else set()
+        if state in ('IN','SE'):
+            self._reset_member(st)
+        elif state in ('CH','ISO_CH'):
+            # CH and isolated CH have identical root roles for metrics.
+            # An ISO_CH -> CH transition is not a new CH incarnation.
+            continuing = old in ('CH','ISO_CH') and st.get('cluster_head') is True
+            st['cluster_head'] = True
+            st['root_ch'] = vid
+            st['primary_ch'] = None
+            st['secondary_ch'] = None
+            st['parent_id'] = None
+            st['parent_node'] = None
+            st['hop_count'] = 0
+            st['role'] = 'CH'
+            st['root_connection_valid'] = True
+            if not continuing:
+                serial = self.epoch_serial.get(vid, 0) + 1
+                self.epoch_serial[vid] = serial
+                st['kernel_root_incarnation'] = serial
+                st['direct_children'] = set()
+                st['cluster_members'] = set()
+                st['sub_cluster_members'] = set()
+            if state == 'CH' and old not in ('CH','ISO_CH'):
+                self.ch_elections += 1
+
+    def _new_nodes(self, active, now):
+        for i in active:
+            st = self._st(i)
+            if st.get('vmasc_state') is None:
+                self._transition(i, 'IN', now)
+
+    def _multi_hop(self, source, depth):
+        seen = {source: 0}
+        queue = _vmasc_deque([source])
+        while queue:
+            node = queue.popleft()
+            if seen[node] >= depth:
+                continue
+            for j in sorted(self.graph.get(node, ())):
+                if j not in seen:
+                    seen[j] = seen[node] + 1
+                    queue.append(j)
+        return seen
+
+    def _compute_scores(self, active):
+        """The paper's AVGREL_SPEED_i, Eq. (1), over MAX_HOP same-direction peers."""
+        depth = int(self.config.vmasc_hops)
+        for i in active:
+            reach = self._multi_hop(i, depth)
+            reach.pop(i, None)
+            v = float(self._st(i)['speed'])
+            self.scores[i] = (sum(abs(v - float(self._st(j)['speed'])) for j in reach) / len(reach)
+                              if reach else 0.0)
+            self._st(i)['vmasc_avg_rel_speed'] = self.scores[i]
+            self._st(i)['vmasc_vib'] = reach
+
+    def _children(self, active):
+        children = {i: set() for i in active}
+        for i in active:
+            st = self._st(i)
+            if st.get('vmasc_state') != 'CM':
+                continue
+            p = st.get('parent_node')
+            if p in children:
+                children[p].add(i)
+        return children
+
+    def _root_valid(self, vid, active):
+        st = self._st(vid)
+        if st.get('vmasc_state') in ('CH','ISO_CH'):
+            return True
+        if st.get('vmasc_state') != 'CM':
+            return False
+        root = st.get('root_ch')
+        if root not in active or self._st(root).get('vmasc_state') not in ('CH','ISO_CH'):
+            return False
+        node = vid
+        seen = set()
+        for expected in range(int(st.get('hop_count') or -1), 0, -1):
+            if node in seen:
+                return False
+            seen.add(node)
+            s = self._st(node)
+            parent = s.get('parent_node')
+            if parent not in active or parent not in self.graph.get(node, ()):
+                return False
+            if self._st(parent).get('hop_count') != expected - 1:
+                return False
+            if self._st(parent).get('root_ch') != root:
+                return False
+            node = parent
+        return node == root
+
+    def _to_se_branch(self, vid, now, active):
+        # A lost parent invalidates every descendant, not just one leaf.
+        children = self._children(active)
+        queue = [vid]
+        visited = set()
+        while queue:
+            i = queue.pop()
+            if i in visited or i not in active:
+                continue
+            visited.add(i)
+            queue.extend(children.get(i, ()))
+            self._transition(i, 'SE', now)
+        return visited
+
+    def _attach(self, vid, parent, now, active, children):
+        s = self._st(vid)
+        ps = self._st(parent)
+        if s['vmasc_state'] != 'SE' or parent not in self.graph.get(vid, ()):
+            return False
+        if ps.get('vmasc_state') not in ('CH','ISO_CH','CM'):
+            return False
+        if not ps.get('root_connection_valid', True):
+            return False
+        root = ps['root_ch']
+        depth = int(ps['hop_count']) + 1
+        if root not in active or depth > int(self.config.vmasc_hops):
+            return False
+        capacity = (int(self.config.vmasc_max_member_ch)
+                    if ps['vmasc_state'] in ('CH','ISO_CH')
+                    else int(self.config.vmasc_max_member_cm))
+        if len(children.get(parent, ())) >= capacity:
+            return False
+        self._transition(vid, 'CM', now)
+        s.update(cluster_head=False, root_ch=root, primary_ch=root,
+                 parent_node=parent, parent_id=parent,
+                 secondary_ch=parent if parent != root else None,
+                 hop_count=depth, role='CM', root_connection_valid=True,
+                 kernel_root_incarnation=self._st(root).get('kernel_root_incarnation'))
+        children.setdefault(parent, set()).add(vid)
+        self.joins += 1
+        return True
+
+    def _repair(self, active, now):
+        # Physical VIB is known at the tick boundary. Lost-parent links are
+        # verified for CM_TIMER seconds; retained-but-broken paths are flagged
+        # invalid for stability/RCAP, and cannot accept descendants.
+        members = sorted((i for i in active if self._st(i).get('vmasc_state') == 'CM'),
+                         key=lambda i: (int(self._st(i).get('hop_count') or 0), i))
+        for i in members:
+            st = self._st(i)
+            if st['vmasc_state'] != 'CM':
+                continue
+            p = st.get('parent_node')
+            root = st.get('root_ch')
+            # CM_TIMER measures missed HELLOs from the IMMEDIATE PARENT.
+            # SUMO reveals departures instantly, but VMaSC does not: a
+            # missing parent must first miss CM_TIMER worth of beacons.
+            # Root-path validity is a separate, stricter metric/forwarding
+            # flag; a downstream CM can keep hearing its parent while an
+            # upstream connection is temporarily invalid.
+            parent_advertising_cluster = (p in active and
+                self._st(p).get('vmasc_state') in ('CH', 'ISO_CH', 'CM'))
+            parent_hello = parent_advertising_cluster and p in self.graph.get(i, ())
+            st['root_connection_valid'] = self._root_valid(i, active)
+            if parent_hello:
+                st['vmasc_link_lost_since'] = None
+            else:
+                lost_at = st.get('vmasc_link_lost_since')
+                if lost_at is None:
+                    st['vmasc_link_lost_since'] = float(now)
+                elif now - float(lost_at) >= float(self.config.vmasc_cm_timer):
+                    self._to_se_branch(i, now, active)
+
+    def _expire_heads(self, active, now):
+        children = self._children(active)
+        for i in sorted(active):
+            st = self._st(i)
+            role = st.get('vmasc_state')
+            if role == 'CH':
+                if children.get(i):
+                    st['vmasc_empty_since'] = None
+                    continue
+                if st.get('vmasc_empty_since') is None:
+                    st['vmasc_empty_since'] = now
+                elif now - st['vmasc_empty_since'] >= float(self.config.vmasc_ch_timer):
+                    self._transition(i, 'SE', now)
+            elif role == 'ISO_CH':
+                if children.get(i):
+                    if now - st['vmasc_since'] >= float(self.config.vmasc_iso_ch_timer):
+                        self._transition(i, 'CH', now)
+                else:
+                    # Paper's SE_BACK: discovery of a CH/CM node that did NOT
+                    # exist in the previous VIB. Merely seeing an old,
+                    # capacity-full CH repeatedly must not cause SE/ISO churn.
+                    vib_now = set(self._multi_hop(i, int(self.config.vmasc_hops))) - {i}
+                    seen = set(st.get('vmasc_seen_vib', vib_now))
+                    newly_discovered = vib_now - seen
+                    st['vmasc_seen_vib'] = vib_now
+                    if any(self._st(j)['vmasc_state'] in ('CH', 'CM')
+                           for j in newly_discovered):
+                        self._transition(i, 'SE', now)
+
+    def _elect(self, active, now):
+        # Each tick uses the available one-hop cluster advertisements. JOIN
+        # succeeds if the parent has room; the original network's packet loss
+        # and latency are not inferred from a mobility-only trace.
+        children = self._children(active)
+        for i in sorted(active):
+            st = self._st(i)
+            if st.get('vmasc_state') == 'IN':
+                if now - st['vmasc_since'] >= float(self.config.vmasc_in_timer):
+                    self._transition(i, 'SE', now)
+        electors = sorted((i for i in active if self._st(i)['vmasc_state'] == 'SE'
+                          and now >= self._st(i).get('vmasc_attempt_after', now)),
+                          key=lambda i: (self.scores[i], i))
+        for i in electors:
+            st = self._st(i)
+            if st['vmasc_state'] != 'SE':
+                continue
+            nbrs = self.graph.get(i, ())
+            # Algorithm 1: CH advertisements first, then CM candidates, ordered
+            # by average relative mobility; ISO-CH acts as a cluster head.
+            heads = sorted((j for j in nbrs if self._st(j)['vmasc_state'] in ('CH','ISO_CH')),
+                           key=lambda j: (self.scores[j], j))
+            members = sorted((j for j in nbrs if self._st(j)['vmasc_state'] == 'CM'),
+                             key=lambda j: (self.scores[j], j))
+            if any(self._attach(i, j, now, active, children) for j in heads):
+                continue
+            if any(self._attach(i, j, now, active, children) for j in members):
+                continue
+            se_peers = {j for j in self._multi_hop(i, int(self.config.vmasc_hops))
+                        if j != i and self._st(j)['vmasc_state'] == 'SE'}
+            if not se_peers:
+                self._transition(i, 'ISO_CH', now)
+            elif all((self.scores[i], i) <= (self.scores[j], j) for j in se_peers):
+                self._transition(i, 'CH', now)
+            else:
+                st['vmasc_attempt_after'] = now + float(self.config.vmasc_se_timer)
+                self.se_retries += 1
+
+    def _subtree(self, head, children):
+        seen = set()
+        todo = [(head, 0)]
+        depths = {}
+        while todo:
+            i, d = todo.pop()
+            if i in seen:
+                raise RuntimeError('cycle in VMaSC membership tree')
+            seen.add(i)
+            depths[i] = d
+            todo.extend((j, d+1) for j in children.get(i, ()))
+        return depths
+
+    def _merge(self, active, now):
+        # Only direct CH-CH neighbors of the same direction; MERGE_TIMER is a
+        # continuous physical-contact condition. Donor = higher AVGREL_SPEED.
+        heads = {i for i in active if self._st(i)['vmasc_state'] == 'CH'}
+        edges = {tuple(sorted((i,j))) for i in heads for j in self.graph.get(i, ()) if j in heads and i != j}
+        self.contacts = {e: self.contacts.get(e, now) for e in edges}
+        for edge in sorted(edges):
+            a, b = edge
+            if now - self.contacts[edge] < float(self.config.vmasc_merge_timer):
+                continue
+            if self._st(a)['vmasc_state'] != 'CH' or self._st(b)['vmasc_state'] != 'CH':
+                continue
+            winner, loser = sorted((a,b), key=lambda j: (self.scores[j], j))
+            children = self._children(active)
+            if len(children[winner]) >= int(self.config.vmasc_max_member_ch):
+                continue
+            # Donor CH must become a CM and preserve its descendants without
+            # violating the *CM* child limit. Re-parenting arbitrary subtrees
+            # would be an invented improvement and is therefore prohibited.
+            if len(children[loser]) > int(self.config.vmasc_max_member_cm):
+                continue
+            branch = self._subtree(loser, children)
+            if 1 + max(branch.values()) > int(self.config.vmasc_hops):
+                continue
+            # Do not merge a tree containing a CM in CM_TIMER link-loss grace.
+            # An orphan or physically disconnected descendant cannot be
+            # made root-connected simply by rewriting its root ID. The paper
+            # requires connectivity of the merged cluster, so defer merging
+            # until the old subtree is genuinely connected/repaired.
+            if any(not self._root_valid(j, active)
+                   for j in branch if j != loser):
+                continue
+            # A valid merge preserves same-direction membership of all nodes.
+            angle = float(self._st(winner)['angle'])
+            if any(abs((float(self._st(j)['angle'])-angle+180.0)%360.0-180.0) >
+                   float(self.config.vmasc_direction_tolerance_deg) for j in branch):
+                continue
+            root_epoch = self._st(winner)['kernel_root_incarnation']
+            for j, relative_depth in branch.items():
+                st = self._st(j)
+                st['root_ch'] = winner
+                st['primary_ch'] = winner
+                st['hop_count'] = 1 + relative_depth
+                st['kernel_root_incarnation'] = root_epoch
+                st['root_connection_valid'] = True
+                if j == loser:
+                    st['parent_node'] = winner
+                    st['parent_id'] = winner
+                    st['secondary_ch'] = None
+                    st['cluster_head'] = False
+                    st['role'] = 'CM'
+                    st['vmasc_state'] = 'CM'
+                    st['vmasc_since'] = now
+                else:
+                    p = st['parent_node']
+                    st['secondary_ch'] = p if p != winner else None
+            self.merges += 1
+            # Reset contact once this pair stops being CH-CH; a later contact
+            # between different CHs is a different merge event.
+            self.contacts.pop(edge, None)
+
+    def _commit_indexes(self, active):
+        T = self.table
+        children = self._children(active)
+        T.all_chs.clear()
+        T.stand_alone.clear()
+        for zone in T.zone_ch:
+            T.zone_ch[zone].clear()
+            T.zone_stand_alone[zone].clear()
+        for i in active:
+            st = self._st(i)
+            st['direct_children'] = set(children.get(i, ()))
+            st['cluster_members'] = set(children.get(i, ()))
+            st['sub_cluster_members'] = set()
+            role = st['vmasc_state']
+            if role in ('CH','ISO_CH'):
+                T.all_chs.add(i)
+                T.zone_ch[st['macro_zone']].add(i)
+                st['cluster_head'] = True
+                st['role'] = 'CH'
+                st['root_connection_valid'] = True
+            elif role in ('IN','SE'):
+                T.stand_alone.add(i)
+                T.zone_stand_alone[st['macro_zone']].add(i)
+                st['cluster_head'] = False
+                st['role'] = 'SA'
+            else:
+                st['cluster_head'] = False
+                st['role'] = 'CM'
+        for i in active:
+            st = self._st(i)
+            if st['vmasc_state'] == 'CM':
+                root = st['root_ch']
+                if root in active:
+                    self._st(root)['sub_cluster_members'].add(i)
+
+    def validate(self, active):
+        c = self.config
+        children = self._children(active)
+        for i in active:
+            st = self._st(i)
+            state = st['vmasc_state']
+            if state in ('CH','ISO_CH'):
+                assert st['root_ch'] == i and st['hop_count'] == 0
+                assert len(children[i]) <= int(c.vmasc_max_member_ch), ('CH capacity', i)
+            elif state == 'CM':
+                assert i not in children[i]
+                assert len(children[i]) <= int(c.vmasc_max_member_cm), ('CM capacity', i)
+                # During CM_TIMER a CM keeps its membership even if the
+                # parent departed. Such a CM must be marked invalid and
+                # cannot accept new children, but it must not fail validation.
+                assert 1 <= int(st['hop_count']) <= int(c.vmasc_hops)
+                if st.get('root_connection_valid'):
+                    assert st['parent_node'] in active
+                    assert st['root_ch'] in active
+                    assert st['kernel_root_incarnation'] == self._st(st['root_ch'])['kernel_root_incarnation']
+                    assert self._root_valid(i, active), ('false valid CM path', i)
+                else:
+                    assert st.get('vmasc_link_lost_since') is not None or (
+                        st['parent_node'] in active and
+                        self._st(st['parent_node']).get('vmasc_state') == 'CM'), (
+                        'invalid CM without a missing-HELLO timer or upstream-invalid CM', i)
+            else:
+                assert st['root_ch'] is None and not st['cluster_head']
+
+    def step(self, now):
+        import utils.util as util
+        active = {i for i in self.table.veh_table.ids()
+                  if self._st(i).get('in_area', False)}
+        if self.table.bus_table.ids():
+            raise ValueError('VMaSC clustering-only baseline requires bus-free traces')
+        self._new_nodes(active, now)
+        self.graph = util.vmasc_neighbor_graph(
+            self.table.veh_table, active, self.config.veh_trans_range,
+            self.config.vmasc_direction_tolerance_deg)
+        self._compute_scores(active)
+        self._repair(active, now)
+        self._expire_heads(active, now)
+        self._elect(active, now)
+        self._merge(active, now)
+        # _repair() checks connectivity before CH state transitions and merges.
+        # Recompute after ALL topology operations so no stale 'True' survives
+        # if a root or a parent relationship changed later in this tick.
+        # This is a validity check, not a re-clustering operation.
+        for i in active:
+            st = self._st(i)
+            if st.get('vmasc_state') == 'CM':
+                st['root_connection_valid'] = self._root_valid(i, active)
+        self._commit_indexes(active)
+        if bool(getattr(self.config,'vmasc_validate',True)):
+            self.validate(active)
+        return active

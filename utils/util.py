@@ -19,15 +19,31 @@ __all__ = [
 import numpy as np
 import random
 import math
-import haversine as hs
+try:
+    import haversine as hs
+except ImportError:
+    # VMaSC only needs spherical point-to-point distances (metres).
+    class _Haversine:
+        class Unit:
+            METERS = 'm'
+        @staticmethod
+        def haversine(a, b, unit='m'):
+            la1, lo1, la2, lo2 = map(math.radians, (a[0], a[1], b[0], b[1]))
+            dlat, dlon = la2-la1, lo2-lo1
+            t = math.sin(dlat/2)**2 + math.cos(la1)*math.cos(la2)*math.sin(dlon/2)**2
+            return 12742000.0 * math.asin(min(1.0, math.sqrt(t)))
+    hs = _Haversine()
 from linked_list import LinkedList
 from scipy import spatial
 import time
 from PIL import Image
 from io import BytesIO
-from selenium import webdriver
-from selenium.webdriver.firefox.options import Options
-from selenium.webdriver.firefox.service import Service
+try:
+    from selenium import webdriver
+    from selenium.webdriver.firefox.options import Options
+    from selenium.webdriver.firefox.service import Service
+except ImportError:
+    webdriver = Options = Service = None  # map screenshots unused by VMaSC
 import os
 import cv2
 import re
@@ -2324,7 +2340,7 @@ def dhcv_threshold(i, veh_table, physical_graph, config):
     avg = sum(speeds) / len(speeds)
     sd = math.sqrt(sum((v - avg) ** 2 for v in speeds) / len(speeds))
     numerator = avg + float(config.dhcv_k) * sd
-    mode = getattr(config, 'dhcv_threshold_mode', 'normalized')
+    mode = getattr(config, 'dhcv_threshold_mode', 'literal')
     if mode == 'literal':
         return numerator / 1000.0
     if mode == 'normalized':
@@ -2417,3 +2433,42 @@ def dhcv_beacon_snapshot(veh_table, zone_vehicles, active_ids, config, zones_obj
         'fraction_with_cnn1': (sum(len(chains[i]) > 1 for i in chains) /
                                len(chains)) if chains else 0.0,
     }
+
+
+# ---------------------------------------------------------------------------
+# VMaSC (Ucar, Ergen, Ozkasap, IEEE TVT 2016) vehicle-only communication graph
+# ---------------------------------------------------------------------------
+def vmasc_neighbor_graph(veh_table, active_ids, transmission_range, direction_tolerance_deg=90.0):
+    """Symmetric one-hop 802.11p-equivalent neighbor discovery from SUMO FCD.
+
+    Only positions, communication radius and travel direction are used. This
+    is a *perfect-beacon, unit-disc* abstraction, not an ns-3 PHY/MAC model.
+    Opposing vehicles are excluded as in Section III; the angular threshold
+    is exposed because the paper does not assign a numeric heading tolerance.
+    The KD-tree is an acceleration only: pair acceptance uses det_dist().
+    """
+    import math as _math
+    from scipy.spatial import cKDTree as _KDTree
+    ids = sorted(set(active_ids))
+    graph = {i: set() for i in ids}
+    if len(ids) < 2:
+        return graph
+    vals = [veh_table.values(i) for i in ids]
+    lat0 = _math.radians(sum(float(v['lat']) for v in vals) / len(vals))
+    scale_x = 111320.0 * max(0.01, _math.cos(lat0))
+    scale_y = 111195.0
+    points = [(float(s['long']) * scale_x, float(s['lat']) * scale_y) for s in vals]
+    cap = max(float(v.get('trans_range', transmission_range)) for v in vals)
+    pairs = _KDTree(points).query_pairs(r=cap * 1.01 + 3.0)
+    for ia, ib in pairs:
+        a, b = ids[ia], ids[ib]
+        sa, sb = vals[ia], vals[ib]
+        bound = min(float(sa.get('trans_range', transmission_range)),
+                    float(sb.get('trans_range', transmission_range)))
+        diff = abs((float(sa['angle']) - float(sb['angle']) + 180.0) % 360.0 - 180.0)
+        if diff > float(direction_tolerance_deg):
+            continue
+        if det_dist(a, veh_table, b, veh_table) <= bound + 1e-8:
+            graph[a].add(b)
+            graph[b].add(a)
+    return graph

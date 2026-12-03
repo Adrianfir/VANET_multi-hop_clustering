@@ -1,0 +1,16 @@
+Required DHCV options in your existing options/constants.py; supply via the project's parser:
+  algorithm = 'DHCV'
+  dhcv_d = 3 (or 2/4 for separate studies)
+  dhcv_alpha = 0.9
+  dhcv_beta = 0.1
+  dhcv_k = 2.0
+  dhcv_ri = 150
+  dhcv_vi = 10
+  dhcv_lsr_mps = 40.0  # local modelling assumption; paper does not specify LSR
+  dhcv_direction_tolerance_deg = 90.0  # local modelling assumption
+  dhcv_threshold_mode = 'literal' OR 'normalized'
+  dhcv_isolated_policy = 'paper_ch'
+The supplied sequential main.py sets threshold_mode='literal' and
+isolated_policy='paper_ch' by default, overriding values in constants.py.
+Do not replace your existing constants.py with an older copy unless you
+first reconcile its input paths, simulation parameters, and other options.
