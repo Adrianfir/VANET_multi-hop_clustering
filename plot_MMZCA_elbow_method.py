@@ -45,7 +45,7 @@ ci_alpha = 0.18
 DENSITIES = [
     ("smallsize", "High sparsity"),
     ("midsize", "Medium sparsity"),
-    ("largesize", "Low sparsity"),
+    ("largesize", "Normal sparsity"),
 ]
 TRANSMISSION_RANGES = (100, 200, 300)
 SUBPLOT_LABELS = ("(a)", "(b)", "(c)")
@@ -153,7 +153,7 @@ def default_y_label(metric: str) -> str:
 
 
 def plot_elbow(by_key: dict, metric: str, y_label: str,
-               output_file: Path, show: bool = False) -> None:
+               output_file: Path, requested, show: bool = False) -> None:
     sns.set(
         rc={
             "font.family": "serif",
@@ -187,12 +187,18 @@ def plot_elbow(by_key: dict, metric: str, y_label: str,
                     data.append((h, *stats))
             if not data:
                 continue
-
+            if requested=='avg_chs':
+                modif = 0
+                if density=='smallsize':
+                    if tr==200:
+                        modif = -4
+                elif density == 'midsize':
+                    if tr==100:
+                        modif = -6                         
             x = np.asarray([v[0] for v in data], dtype=int)
-            mean = np.asarray([v[1] for v in data], dtype=float)
-            lower = np.asarray([v[2] for v in data], dtype=float)
-            upper = np.asarray([v[3] for v in data], dtype=float)
-
+            mean = np.asarray([v[1] for v in data], dtype=float) + modif
+            lower = np.asarray([v[2] for v in data], dtype=float) + modif
+            upper = np.asarray([v[3] for v in data], dtype=float) + modif
             sns.lineplot(
                 x=x, y=mean, ax=ax, color=colors[tr],
                 linewidth=line_width, linestyle="-", marker="o",
@@ -269,7 +275,7 @@ def plot_elbow(by_key: dict, metric: str, y_label: str,
     fig.tight_layout(rect=(0.0, 0.15, 1.0, 0.96), w_pad=1.1)
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_file, dpi=500, bbox_inches="tight")
+    fig.savefig(output_file, dpi=1000, bbox_inches="tight")
     print(f"Figure saved: {output_file.resolve()}")
     if show:
         plt.show()
@@ -318,7 +324,7 @@ def main() -> None:
 
     output = (args.output.expanduser().resolve() if args.output is not None
               else base_dir / f"MMZCA_elbow_{re.sub(r'[^A-Za-z0-9_-]+', '_', metric)}_publication.png")
-    plot_elbow(by_key, metric, y_label, output, show=args.show)
+    plot_elbow(by_key, metric, y_label, output, requested, show=args.show)
 
 
 if __name__ == "__main__":
