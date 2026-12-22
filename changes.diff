@@ -1,0 +1,198 @@
+--- a/options/constants.py
++++ b/options/constants.py
+@@ -1,7 +1,7 @@
+ """MMZCA experiment configuration (active simulation settings only).
+ 
+-The values below reproduce the USER-SUPPLIED large-density, TR=300 m,
+-200-tick experiment.  Configuration parameters used only by retired
++The additional root-wide limit defaults to 35 CMs. Use --max_cluster_members 0
++to recover the previous admission rule. Configuration parameters used only by retired
+ SMZCA-style helper paths have been removed from the active argument parser.
+ 
+ Units: zone side lengths in kilometres; transmission ranges in metres;
+@@ -86,6 +86,9 @@
+         # Admission also requires a valid root path, depth, and physical link.
+         max_ch_members = 35
+         max_rn_members = 20
++        # Independent root-wide budget. Count every attached CM, including
++        # relays and depth-H_max leaves. Exclude the CH. Zero disables it.
++        max_cluster_members = 35
+ 
+         # ==================================================================
+         # 3. Physical-link score L_ij and affinity-aware parent evaluation
+@@ -167,7 +170,7 @@
+         # Upper bound on any committed parent link, in METRES, for the
+         # root-centred kernel coverage radius:
+         # r_K = ceil((H_max-1)*R_edge_max/(1000*alpha_micro)), k=2*r_K+1.
+-        # Here H_max=3, range=300 m, alpha_micro=0.1 km => r_K=6, k=13.
++        # Here H_max=5, range=300 m, alpha_micro=0.1 km => r_K=12, k=25.
+         kernel_max_edge_range_m = max(veh_trans_range, bus_trans_range)
+ 
+         # ==================================================================
+@@ -208,6 +211,8 @@
+                             help='Bus transmission range (m).')
+         parser.add_argument('--h_max', type=int, default=h_max,
+                             help='Maximum permitted root-to-member hop depth H_max.')
++        parser.add_argument('--max_cluster_members', type=int, default=max_cluster_members,
++                            help='Total CMs per root across all depths, excluding CH (0 = legacy).')
+         parser.add_argument('--max_ch_members', type=int, default=max_ch_members,
+                             help='Maximum direct-child capacity of a root CH.')
+         parser.add_argument('--max_rn_members', type=int, default=max_rn_members,
+@@ -237,6 +242,8 @@
+         parser.add_argument('--priority_counter', type=int, default=priority_counter,
+                             help='Previous-root recovery preference duration (ticks).')
+ 
++        parser.add_argument('--deduplicate_kernel_messages', action='store_true',
++                            help='Suppress duplicate same-tick sketch sends on the same directed edge.')
+         parser.add_argument('--kernel_quantile_samples', type=int, default=kernel_quantile_samples,
+                             help='M diagonal midpoint-quantile samples per kernel projection.')
+         parser.add_argument('--kernel_ttl', type=int, default=kernel_ttl,
+--- a/data_cluster.py
++++ b/data_cluster.py
+@@ -122,6 +122,8 @@
+         # and versions live IN self.veh_table / self.bus_table dictionaries.
+         # Only in-flight one-hop messages and persistent CH incarnation numbers
+         # are kept here at the simulation-coordination level.
++        uhelp.cluster_limit(config)  # reject an invalid setting before the first tick
++        self.mmzca_admissions = []  # per-tick audit only, (root, depth, accepted)
+         self.kernel_messages = []
+         self.kernel_root_registry = {}
+         self.kernel_stats = {'kernel_messages_sent': 0,
+@@ -211,6 +213,7 @@
+         if begin_tick is not None:
+             begin_tick()
+         self._tvct_events_this_tick = []
++        self.mmzca_admissions = []
+         zone_lookup = getattr(self, '_mmzca_fast_zone', None)
+         if zone_lookup is None:  # compatibility with isolated regression harnesses
+             zone_lookup = lambda z, y, x: z.det_zone(y, x)
+@@ -610,9 +613,17 @@
+                 options.append(preferred)
+         options.append((bus_candidates, ch_candidates, cm_candidates))
+ 
++        denied_roots = set()
+         for initial_groups in options:
+             remaining = [set(group) for group in initial_groups]
+             while any(remaining):
++                # Do not retry a denied root via another relay in this request,
++                # even when the priority pass falls back to all candidates.
++                if denied_roots:
++                    remaining = [{j for j in group if self._mmzca_root(j) not in denied_roots}
++                                 for group in remaining]
++                    if not any(remaining):
++                        break
+                 parent_id, score, detail = util.choose_mmzca_parent(
+                     veh_id, self.veh_table, self.bus_table,
+                     remaining[0], remaining[1], remaining[2],
+@@ -630,15 +641,21 @@
+                             and parent.get('admit_children') is not False
+                             and detail['depth'] <= int(config.h_max))
+                 if feasible:
+-                    self.bus_table, self.veh_table, self.stand_alone, self.zone_stand_alone = \
+-                        uhelp.attach_to_parent(
+-                            root_id, parent_id, veh_id,
+-                            self.veh_table, self.bus_table, config, self.time,
+-                            bus_candidates, ch_candidates,
+-                            self.stand_alone, self.zone_stand_alone, other_vehs,
+-                            root_cost_value=score if parent_id == root_id else None,
+-                            parent_cost_value=score
+-                        )
++                    try:
++                        self.bus_table, self.veh_table, self.stand_alone, self.zone_stand_alone = \
++                            uhelp.attach_to_parent(
++                                root_id, parent_id, veh_id,
++                                self.veh_table, self.bus_table, config, self.time,
++                                bus_candidates, ch_candidates,
++                                self.stand_alone, self.zone_stand_alone, other_vehs,
++                                root_cost_value=score if parent_id == root_id else None,
++                                parent_cost_value=score
++                            )
++                    except uhelp.ClusterFull:
++                        denied_roots.add(root_id)
++                        self.mmzca_admissions.append((root_id, detail['depth'], False))
++                        continue
++                    self.mmzca_admissions.append((root_id, detail['depth'], True))
+                     st = self.veh_table.values(veh_id)
+                     if (st is None or st.get('primary_ch') != root_id
+                             or (parent_id != root_id and st.get('secondary_ch') != parent_id)):
+--- a/utils/util_helper.py
++++ b/utils/util_helper.py
+@@ -593,6 +593,33 @@
+ 
+     return best_id, best_score
+ 
++class ClusterFull(ValueError):
++    """The selected root cannot grant a fresh CM slot."""
++
++
++def cluster_limit(config):
++    # Support experiment drivers that build their own config objects.
++    value = getattr(config, 'max_cluster_members', 35)
++    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
++        raise ValueError('max_cluster_members must be an integer >= 0 (0 disables the limit)')
++    return int(value)
++
++
++def root_has_room(root, config):
++    """Simulate a serialized grant at the root, using its two existing ledgers.
++
++    Only use this for fresh SA joins. A same-root move preserves membership.
++    No delayed kernel, eligibility histogram or multi-hop neighbor lookup is
++    used to compute the candidate score.
++    """
++    limit = cluster_limit(config)
++    if not limit:
++        return True
++    # At the ROOT these two sets are disjoint and represent every depth.
++    # At a relay sub_cluster_members means something different.
++    return len(root['cluster_members']) + len(root['sub_cluster_members']) < limit
++
++
+ def attach_to_parent(root_id, parent_id, veh_id,
+                      veh_table, bus_table, config, sec,
+                      bus_candidates, ch_candidates,
+@@ -641,6 +668,11 @@
+     children = parent.get('direct_children', set())
+     if len(children) >= int(capacity) and veh_id not in children:
+         raise ValueError('The selected parent has reached its child capacity')
++
++    # Each call runs to completion before the next join is processed.
++    # Reject before changing any role, episode, child set or SA index.
++    if not root_has_room(root, config):
++        raise ClusterFull('No remaining CM slot at root ' + str(root_id))
+ 
+     # direct attachment to root
+     if parent_id == root_id:
+@@ -1021,6 +1053,11 @@
+         if root_id is None:
+             return False
+ 
++    # Compatibility with the legacy single_hop and multi_hop entry points.
++    if (get_root(veh_id, veh_table, bus_table) is None
++            and not root_has_room(get_node_state(root_id, veh_table, bus_table), config)):
++        return False
++
+     # keep your integrity logic here for now
+     if not hierarchical_integrity_ok(
+         veh_id, parent_id, root_id,
+--- a/utils/util.py
++++ b/utils/util.py
+@@ -1806,7 +1806,18 @@
+     if message_delay < 1:
+         raise ValueError('kernel_message_delay_ticks must be at least 1')
+ 
++    # A new child can be reached both by refresh/forwarding and the
++    # catch-up pass. Optional coalescing preserves the first copy of each
++    # version on a directed edge, without suppressing other versions or ticks.
++    emitted = set() if getattr(config, 'deduplicate_kernel_messages', False) else None
++
+     def send(kind, sender, receiver, payload):
++        if emitted is not None and kind == 'kernel' and payload is not None:
++            key = (sender, receiver, payload['root_id'], payload['incarnation'],
++                   payload['snapshot_version'])
++            if key in emitted:
++                return
++            emitted.add(key)
+         msg = {'deliver_at': now + message_delay, 'kind': kind, 'sender': sender,
+                'receiver': receiver, 'payload': payload}
+         next_messages.append(msg)

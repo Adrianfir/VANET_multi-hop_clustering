@@ -593,6 +593,33 @@ def best_pch_for_sa(veh_id, near_sa,
 
     return best_id, best_score
 
+class ClusterFull(ValueError):
+    """The selected root cannot grant a fresh CM slot."""
+
+
+def cluster_limit(config):
+    # Support experiment drivers that build their own config objects.
+    value = getattr(config, 'max_cluster_members', 35)
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 0:
+        raise ValueError('max_cluster_members must be an integer >= 0 (0 disables the limit)')
+    return int(value)
+
+
+def root_has_room(root, config):
+    """Simulate a serialized grant at the root, using its two existing ledgers.
+
+    Only use this for fresh SA joins. A same-root move preserves membership.
+    No delayed kernel, eligibility histogram or multi-hop neighbor lookup is
+    used to compute the candidate score.
+    """
+    limit = cluster_limit(config)
+    if not limit:
+        return True
+    # At the ROOT these two sets are disjoint and represent every depth.
+    # At a relay sub_cluster_members means something different.
+    return len(root['cluster_members']) + len(root['sub_cluster_members']) < limit
+
+
 def attach_to_parent(root_id, parent_id, veh_id,
                      veh_table, bus_table, config, sec,
                      bus_candidates, ch_candidates,
@@ -641,6 +668,11 @@ def attach_to_parent(root_id, parent_id, veh_id,
     children = parent.get('direct_children', set())
     if len(children) >= int(capacity) and veh_id not in children:
         raise ValueError('The selected parent has reached its child capacity')
+
+    # Each call runs to completion before the next join is processed.
+    # Reject before changing any role, episode, child set or SA index.
+    if not root_has_room(root, config):
+        raise ClusterFull('No remaining CM slot at root ' + str(root_id))
 
     # direct attachment to root
     if parent_id == root_id:
@@ -1020,6 +1052,11 @@ def feasible_visible_candidate(veh_id, cand_id,
         parent_id = cand_id
         if root_id is None:
             return False
+
+    # Compatibility with the legacy single_hop and multi_hop entry points.
+    if (get_root(veh_id, veh_table, bus_table) is None
+            and not root_has_room(get_node_state(root_id, veh_table, bus_table), config)):
+        return False
 
     # keep your integrity logic here for now
     if not hierarchical_integrity_ok(

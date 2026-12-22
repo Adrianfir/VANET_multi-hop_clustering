@@ -60,10 +60,10 @@ METRIC_ALIASES = {
 
 def default_input_path(base_dir: Path) -> Path:
     candidates = [
-        base_dir / "elbow_method_results" / "mmzca_elbow_all_metrics.json",
-        base_dir / "mmzca_elbow_all_metrics.json",
-        base_dir / "MMZCA_elbow_hmax_0-20_merged.json",
-        base_dir / '/Users/pouyafirouzmakan/Desktop/mmzca_elbow_all_metrics.json'
+        base_dir / "elbow_method_results" / "mmzca_elbow_all_metrics.json"
+        # base_dir / "mmzca_elbow_all_metrics.json",
+        # base_dir / "MMZCA_elbow_hmax_0-20_merged.json"
+        # base_dir / '/Users/pouyafirouzmakan/Desktop/mmzca_elbow_all_metrics.json'
     ]
     return next((p for p in candidates if p.is_file()), candidates[0])
 

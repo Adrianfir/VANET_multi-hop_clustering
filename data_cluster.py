@@ -122,6 +122,8 @@ class DataTable:
         # and versions live IN self.veh_table / self.bus_table dictionaries.
         # Only in-flight one-hop messages and persistent CH incarnation numbers
         # are kept here at the simulation-coordination level.
+        uhelp.cluster_limit(config)  # reject an invalid setting before the first tick
+        self.mmzca_admissions = []  # per-tick audit only, (root, depth, accepted)
         self.kernel_messages = []
         self.kernel_root_registry = {}
         self.kernel_stats = {'kernel_messages_sent': 0,
@@ -211,6 +213,7 @@ class DataTable:
         if begin_tick is not None:
             begin_tick()
         self._tvct_events_this_tick = []
+        self.mmzca_admissions = []
         zone_lookup = getattr(self, '_mmzca_fast_zone', None)
         if zone_lookup is None:  # compatibility with isolated regression harnesses
             zone_lookup = lambda z, y, x: z.det_zone(y, x)
@@ -610,9 +613,17 @@ class DataTable:
                 options.append(preferred)
         options.append((bus_candidates, ch_candidates, cm_candidates))
 
+        denied_roots = set()
         for initial_groups in options:
             remaining = [set(group) for group in initial_groups]
             while any(remaining):
+                # Do not retry a denied root via another relay in this request,
+                # even when the priority pass falls back to all candidates.
+                if denied_roots:
+                    remaining = [{j for j in group if self._mmzca_root(j) not in denied_roots}
+                                 for group in remaining]
+                    if not any(remaining):
+                        break
                 parent_id, score, detail = util.choose_mmzca_parent(
                     veh_id, self.veh_table, self.bus_table,
                     remaining[0], remaining[1], remaining[2],
@@ -630,15 +641,21 @@ class DataTable:
                             and parent.get('admit_children') is not False
                             and detail['depth'] <= int(config.h_max))
                 if feasible:
-                    self.bus_table, self.veh_table, self.stand_alone, self.zone_stand_alone = \
-                        uhelp.attach_to_parent(
-                            root_id, parent_id, veh_id,
-                            self.veh_table, self.bus_table, config, self.time,
-                            bus_candidates, ch_candidates,
-                            self.stand_alone, self.zone_stand_alone, other_vehs,
-                            root_cost_value=score if parent_id == root_id else None,
-                            parent_cost_value=score
-                        )
+                    try:
+                        self.bus_table, self.veh_table, self.stand_alone, self.zone_stand_alone = \
+                            uhelp.attach_to_parent(
+                                root_id, parent_id, veh_id,
+                                self.veh_table, self.bus_table, config, self.time,
+                                bus_candidates, ch_candidates,
+                                self.stand_alone, self.zone_stand_alone, other_vehs,
+                                root_cost_value=score if parent_id == root_id else None,
+                                parent_cost_value=score
+                            )
+                    except uhelp.ClusterFull:
+                        denied_roots.add(root_id)
+                        self.mmzca_admissions.append((root_id, detail['depth'], False))
+                        continue
+                    self.mmzca_admissions.append((root_id, detail['depth'], True))
                     st = self.veh_table.values(veh_id)
                     if (st is None or st.get('primary_ch') != root_id
                             or (parent_id != root_id and st.get('secondary_ch') != parent_id)):

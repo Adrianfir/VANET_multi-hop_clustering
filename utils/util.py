@@ -1806,7 +1806,18 @@ def mmzca_kernel_tick(veh_table, bus_table, micro_zones, config, now,
     if message_delay < 1:
         raise ValueError('kernel_message_delay_ticks must be at least 1')
 
+    # A new child can be reached both by refresh/forwarding and the
+    # catch-up pass. Optional coalescing preserves the first copy of each
+    # version on a directed edge, without suppressing other versions or ticks.
+    emitted = set() if getattr(config, 'deduplicate_kernel_messages', False) else None
+
     def send(kind, sender, receiver, payload):
+        if emitted is not None and kind == 'kernel' and payload is not None:
+            key = (sender, receiver, payload['root_id'], payload['incarnation'],
+                   payload['snapshot_version'])
+            if key in emitted:
+                return
+            emitted.add(key)
         msg = {'deliver_at': now + message_delay, 'kind': kind, 'sender': sender,
                'receiver': receiver, 'payload': payload}
         next_messages.append(msg)

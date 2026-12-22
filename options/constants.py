@@ -1,7 +1,7 @@
 """MMZCA experiment configuration (active simulation settings only).
 
-The values below reproduce the USER-SUPPLIED large-density, TR=300 m,
-200-tick experiment.  Configuration parameters used only by retired
+The additional root-wide limit defaults to 35 CMs. Use --max_cluster_members 0
+to recover the previous admission rule. Configuration parameters used only by retired
 SMZCA-style helper paths have been removed from the active argument parser.
 
 Units: zone side lengths in kilometres; transmission ranges in metres;
@@ -31,7 +31,7 @@ class Inputs:
         # ==================================================================
         # Select the traffic-density dataset; this is a file-selection option,
         # not an optimization weight or vehicle communication parameter.
-        data_density = 'midsize'
+        data_density = 'largesize'
         traffic_folder = (
             pathlib.Path(__file__).parent.parent.parent.absolute()
             / 'traffic_data'
@@ -55,8 +55,8 @@ class Inputs:
 
         # SUMO timestep index at which the observation begins.  'iter' is the
         # number of successive one-second updates after initialization.
-        start_time = 900
-        iter = 200
+        start_time = 400
+        iter = 2600
 
         # Hash-table sizing parameter used by DataTable initialization; it is
         # a storage setting, NOT the number of active vehicles in the trace.
@@ -75,8 +75,8 @@ class Inputs:
 
         # Transmission ranges in metres.  A physical parent-child link (i,j)
         # is feasible only if its distance <= min(TR_i, TR_j), per Eq. (comm).
-        veh_trans_range = 300
-        bus_trans_range = 300
+        veh_trans_range = 100
+        bus_trans_range = 100
 
         # Maximum number of parent links from a root CH to any CM:
         # d_i = d_parent + 1 <= H_max.  A CM at H_max cannot admit children.
@@ -86,6 +86,9 @@ class Inputs:
         # Admission also requires a valid root path, depth, and physical link.
         max_ch_members = 35
         max_rn_members = 20
+        # Independent root-wide budget. Count every attached CM, including
+        # relays and depth-H_max leaves. Exclude the CH. Zero disables it.
+        max_cluster_members = 35
 
         # ==================================================================
         # 3. Physical-link score L_ij and affinity-aware parent evaluation
@@ -167,7 +170,7 @@ class Inputs:
         # Upper bound on any committed parent link, in METRES, for the
         # root-centred kernel coverage radius:
         # r_K = ceil((H_max-1)*R_edge_max/(1000*alpha_micro)), k=2*r_K+1.
-        # Here H_max=3, range=300 m, alpha_micro=0.1 km => r_K=6, k=13.
+        # Here H_max=5, range=300 m, alpha_micro=0.1 km => r_K=12, k=25.
         kernel_max_edge_range_m = max(veh_trans_range, bus_trans_range)
 
         # ==================================================================
@@ -208,6 +211,8 @@ class Inputs:
                             help='Bus transmission range (m).')
         parser.add_argument('--h_max', type=int, default=h_max,
                             help='Maximum permitted root-to-member hop depth H_max.')
+        parser.add_argument('--max_cluster_members', type=int, default=max_cluster_members,
+                            help='Total CMs per root across all depths, excluding CH (0 = legacy).')
         parser.add_argument('--max_ch_members', type=int, default=max_ch_members,
                             help='Maximum direct-child capacity of a root CH.')
         parser.add_argument('--max_rn_members', type=int, default=max_rn_members,
@@ -237,6 +242,8 @@ class Inputs:
         parser.add_argument('--priority_counter', type=int, default=priority_counter,
                             help='Previous-root recovery preference duration (ticks).')
 
+        parser.add_argument('--deduplicate_kernel_messages', action='store_true',
+                            help='Suppress duplicate same-tick sketch sends on the same directed edge.')
         parser.add_argument('--kernel_quantile_samples', type=int, default=kernel_quantile_samples,
                             help='M diagonal midpoint-quantile samples per kernel projection.')
         parser.add_argument('--kernel_ttl', type=int, default=kernel_ttl,
